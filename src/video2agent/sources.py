@@ -32,6 +32,7 @@ from .util import (
 
 _BV = re.compile(r"(BV[0-9A-Za-z]{6,})")
 _NATIVE_FORMAT = "best/bestvideo/bestaudio"
+_NON_MEDIA_SUFFIXES = (".vtt", ".srt", ".json", ".part", ".ytdl")
 
 
 def _ytdlp() -> list[str]:
@@ -342,7 +343,7 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
             if _is_subtitle_download_error(detail):
                 existing_media = [
                     p for p in sorted(out_dir.glob("source.*"))
-                    if p.suffix.lower() not in (".vtt", ".srt", ".json", ".part", ".ytdl")
+                    if p.suffix.lower() not in _NON_MEDIA_SUFFIXES
                 ]
                 if existing_media:
                     return existing_media[0], meta
@@ -357,7 +358,7 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
             candidates.append(p)
     if not candidates:
         candidates = sorted(out_dir.glob("source.*"))
-        candidates = [p for p in candidates if p.suffix.lower() not in (".vtt", ".srt", ".json")]
+        candidates = [p for p in candidates if p.suffix.lower() not in _NON_MEDIA_SUFFIXES]
     if not candidates:
         raise Video2AgentError("E_DOWNLOAD", "Download finished but no media file was found.", "Check the output directory.")
     return candidates[0], meta

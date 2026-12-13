@@ -12,7 +12,7 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
   function write(campaign) {
     fs.mkdirSync(dir(), { recursive: true })
     const target = file(campaign.id)
-    const tmp = target + '.tmp-' + process.pid
+    const tmp = target + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
     fs.writeFileSync(tmp, JSON.stringify(campaign, null, 2), 'utf8')
     fs.renameSync(tmp, target)
   }
@@ -151,7 +151,7 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
         if (item.missing_ticks >= 240) {
           item.state = 'failed'
           item.error_code = 'E_WORKER_LOST'
-          item.error_message = '后台任务状态丢失（sidecar 不存在）'
+          item.error_message = '后台任务状态已丢失，请重试'
           changed = true
         }
         continue
@@ -215,7 +215,9 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
       cover_url: candidate.cover_url || '',
       source: candidate.url || (candidate.platform === 'douyin'
         ? 'https://www.douyin.com/video/' + candidate.video_id
-        : 'https://www.bilibili.com/video/' + candidate.video_id),
+        : candidate.platform === 'youtube'
+          ? 'https://www.youtube.com/watch?v=' + candidate.video_id
+          : 'https://www.bilibili.com/video/' + candidate.video_id),
       reason: candidate.reason || '',
       primary: candidate.primary === true,
       state: 'queued',

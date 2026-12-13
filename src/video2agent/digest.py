@@ -267,7 +267,7 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         warnings.append({
             "code": "DIGEST_SAMPLED",
             "message": f"转写仅含前 {chars} 字符（到 {_format_ms(next_start)}），未覆盖后半段；"
-                       f"若找特定内容请先用 find(scope='library', queries=[...]) 搜关键词，再看画面。",
+                       "若找特定内容请先按关键词检索，再按需查看画面。",
         })
     transcript_chars = sum(len(str(seg.get("text") or "")) for seg in segments)
     low_text = (not segments) or (transcript_chars < 150)

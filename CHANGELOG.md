@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 (2026-12-14)
+
+- Find fast actions in recordings by asking your agent to check motion peaks, nearby frames and sudden sounds together. MCP and DSH can now inspect up to eight seconds at a time using original frame timestamps and follow a visible point until the match becomes unreliable. No extra model is required.
+- Check indexed evidence, media availability and frame rate with `overview --state`, MCP `video_digest(mode="state")` or DSH `outline` with `detail="state"`. These queries do not fetch or decode the video.
+- Trusted local Python callers can verify a source revision and read the original via `open_source`. Use `extract_display_frame` to sample the frame visible at a playback time. Existing single and batch extraction keep their original timing.
+- Updated plugin registration and host dependencies for DSH 0.3.0-rc.1. Search now respects the requested transcript or on-screen text source when several results overlap. Comparisons prioritize evidence over title matches. Incomplete downloads are ignored.
+- Local source folders are hidden in overview results and missing-media messages. Rapid settings edits and interrupted sign-ins are handled more reliably.
+
 ## 0.6.0 (2026-12-09)
 
 - **Built-in burned-in subtitle reading with multilingual support.** Video2Agent can now read subtitles burned directly into the video picture—on silent clips, before speech recognition is set up, or whenever you prefer reading on-screen subtitles first—with automatic fallback to speech recognition and on-demand packs for Traditional Chinese, Japanese, Korean, Latin-script, and Cyrillic languages.

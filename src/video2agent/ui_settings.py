@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import util
 from .config import Config
 from .util import Video2AgentError
 
@@ -91,6 +92,36 @@ def read_ui_settings(cfg: Config) -> dict[str, Any]:
     return sanitize_ui_settings(raw)
 
 
+def _stale_settings_lock(lock: Path) -> bool:
+    age = time.time() - lock.stat().st_mtime
+    if age < 1:
+        return False
+    with lock.open("rb") as handle:
+        owner = handle.read(64).partition(b":")[0]
+    if owner.isdigit() and 0 < (pid := int(owner)) < 2**31:
+        return not util.pid_alive(pid)
+    return age >= 30
+
+
+def _reclaim_settings_lock(lock: Path) -> bool:
+    try:
+        if time.time() - lock.stat().st_mtime < 1:
+            return False
+        # Only one writer can check and move the stale lock. Another writer
+        # may acquire a fresh lock as soon as the stale lock has been moved.
+        with util.try_file_lock(lock.with_name(lock.name + ".reap")) as acquired:
+            if not acquired or not _stale_settings_lock(lock):
+                return False
+            stale = lock.with_name(f"{lock.name}.stale-{os.getpid()}-{threading.get_ident()}")
+            lock.rename(stale)
+            stale.unlink(missing_ok=True)
+            return True
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        return False
+
+
 def patch_ui_settings(cfg: Config, patch: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(patch, dict):
         raise Video2AgentError("E_SETTINGS", "Settings patch must be a JSON object.")
@@ -110,14 +141,18 @@ def patch_ui_settings(cfg: Config, patch: dict[str, Any]) -> dict[str, Any]:
             handle = lock.open("xb")
             break
         except FileExistsError:
+            if _reclaim_settings_lock(lock):
+                continue
             if time.monotonic() >= deadline:
                 raise Video2AgentError("E_BUSY", "Settings are being saved.", "Try again shortly.") from None
             time.sleep(0.02)
     try:
         with handle:
+            handle.write(f"{os.getpid()}:{int(time.time() * 1000)}".encode("ascii"))
+            handle.flush()
             return _merge_ui_settings(path, patch, allowed)
     finally:
-        lock.unlink()
+        lock.unlink(missing_ok=True)
 
 
 def _merge_ui_settings(path: Path, patch: dict[str, Any], allowed: set[str]) -> dict[str, Any]:

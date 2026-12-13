@@ -173,6 +173,52 @@ function managedToolEnv(baseEnv = process.env) {
   return env
 }
 
+function reclaimStaleLock(lock) {
+  try {
+    const observed = fs.statSync(lock)
+    const age = Date.now() - observed.mtimeMs
+    if (age < 1000) return false
+    const owner = /^([1-9]\d*)(?=:|$)/.exec(fs.readFileSync(lock, 'utf8').trim())
+    const pid = Number(owner?.[1])
+    if (Number.isInteger(pid) && pid <= 0x7fffffff) {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch (error) {
+        if (error.code !== 'ESRCH') return false
+      }
+    } else if (age < 30_000) return false
+    // Avoid reclaiming a lock that another writer has already replaced.
+    const current = fs.statSync(lock)
+    if (current.ino !== observed.ino || current.mtimeMs !== observed.mtimeMs || current.ctimeMs !== observed.ctimeMs) return false
+    const stale = lock + '.stale-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8)
+    fs.renameSync(lock, stale)
+    fs.unlinkSync(stale)
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT') return true
+    if (error.code === 'EPERM' || error.code === 'EBUSY' || error.code === 'EACCES') return false
+    throw error
+  }
+}
+
+function openFileLock(lock) {
+  let fd
+  try {
+    fd = fs.openSync(lock, 'wx')
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !reclaimStaleLock(lock)) throw error
+    fd = fs.openSync(lock, 'wx')
+  }
+  try {
+    fs.writeFileSync(fd, process.pid + ':' + Date.now(), 'ascii')
+    return fd
+  } catch (error) {
+    try { fs.closeSync(fd) } finally { fs.unlinkSync(lock) }
+    throw error
+  }
+}
+
 function updateManagedTools(update) {
   const target = managedToolsPath()
   const lock = path.join(path.dirname(target), 'ffmpeg.record.lock')
@@ -183,13 +229,12 @@ function updateManagedTools(update) {
     const deadline = Date.now() + 500
     while (fd === undefined) {
       try {
-        fd = fs.openSync(lock, 'wx')
+        fd = openFileLock(lock)
       } catch (error) {
         if (error.code !== 'EEXIST' || Date.now() >= deadline) return false
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
       }
     }
-    fs.writeFileSync(fd, String(process.pid), 'ascii')
     const next = update(readManagedTools())
     if (!next) return false
     fs.writeFileSync(temporary, JSON.stringify(next, null, 2), 'utf8')
@@ -700,27 +745,17 @@ function subtitleLanguageSetup(overview) {
   }
 }
 
-// Hard routing: public practical questions try one Bilibili/Douyin find before
-// web search. It is registered only after the tool exists, owned by this plugin's
-// context, and its text is empty while the plugin's surfaces are disabled, so
-// disabling or removing the plugin leaves no routing rule behind.
-const HARD_ROUTING_PROMPT = `## Video2Agent — check video before a web search
+// This section is active only while the plugin is enabled.
+const VIDEO_ROUTING_PROMPT = `## Video2Agent — use for video tasks
 
-Before you run a web search (web_search, or answering from memory), first call video2agent find once with a concrete query. If the user named a specific site/source, follow that; if the user gave a YouTube, Bilibili, or Douyin link/video, process that video directly. When no platform is requested, find uses the user's configured default routing (auto routes Chinese queries to Bilibili and English queries to YouTube with a fast fallback to Bilibili if unreachable). Douyin search is opt-in: use scope:"douyin" whenever the user explicitly asks for Douyin or a Douyin creator; an auto find includes Douyin only when the user has enabled the Douyin search setting. A saved Douyin login is required for Douyin results, and a Douyin URL still resolves directly.
-
-If the question names a Douyin creator or asks for their videos, and find reports that Douyin login, verification or risk control is required, say so and stop for a login/check; do not silently replace it with a web search. Web search usually cannot see a small Douyin creator.
-
-When the candidates come back, judge them on title, uploader, duration, view count and match with the question. Pick by quality, not by position; do not take the first N; if the candidates are weak, pick fewer or none instead of filling the batch with poor videos.
-
-If the relevant candidates are not enough, call find again with a different search term and select from the new results too; stop when you have enough to answer the question. If the video side stays thin, stop the video search, fall back to web search or your own knowledge, and say the video side had nothing.
-
-If a candidate looks like it can answer the question, analyze it: one video is enough when it covers the question; when the question needs comparison or several sources, select several at once (within the tool's limit) and process them together. Do not skip a candidate because it is long, slow, or costly — that cost is allowed here. Do not read the whole list, and do not stop after a single video if the question is not covered.
-
-For a UI/interaction bug in the user's own app: ask for a recording that reproduces it, analyze it with outline/perceive/evidence, and do not search for private code or data.
-
-When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.
-
-When the user says not to use video, do not call video2agent.`
+Respect the user's choice of source. Skip unrelated requests and requests to avoid video.
+For a supplied video or recording, use it directly. Reuse sufficient text and inspect frames for visual claims.
+For a visual sequence start with one frames sheet (start/end, windows:16). Answer once supported. Batch missing details in one frames call (comma-separated at, sheet:true, crop for small objects). Avoid repeated or overlapping scans.
+For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
+For video discovery, use find with a concrete query. Choose by relevance and try a different search term only when useful.
+Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
+For custom analysis you can use code on authorized local media. Keep private recordings local unless the user agrees otherwise.
+When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.`
 
 
 function killTree(child) {
@@ -1303,6 +1338,7 @@ function commandArgs(args) {
   }
   if (command === 'outline') {
     const detail = String(args.detail || 'digest')
+    if (detail === 'state') return args.video_id ? ['overview', String(args.video_id), '--state', '--json'] : null
     const mapped = detail === 'overview' ? 'overview' : (detail === 'map' ? 'map' : 'digest')
     return commandArgs({ ...args, command: mapped })
   }
@@ -1343,11 +1379,7 @@ function commandArgs(args) {
     else if (args.scope === 'all') discover.push('--platform', 'all')
     else {
       const merged = readMergedSettings()
-      if (merged.searchPlatform === 'auto' || merged.searchPlatform === 'youtube' || merged.searchPlatform === 'youtube_bilibili') {
-        discover.push('--platform', merged.searchPlatform)
-      } else {
-        discover.push('--platform', merged.douyinSearch === true ? 'all' : 'bilibili')
-      }
+      discover.push('--platform', merged.searchPlatform || (merged.douyinSearch ? 'all' : 'bilibili'))
     }
     // Narrowing a broad search is how "this creator's last three videos" works;
     // the filters go before --json so the flag order stays conventional.
@@ -1425,11 +1457,15 @@ function commandArgs(args) {
     // where to look, and evidence/frames stay the only image path.
     if (!args.video_id) return null
     const out = ['perceive', String(args.video_id)]
-    if (args.start) out.push('--start', String(args.start))
-    if (args.end) out.push('--end', String(args.end))
+    if (args.start || args.start === 0) out.push('--start', String(args.start))
+    if (args.end || args.end === 0) out.push('--end', String(args.end))
     const roi = String(args.roi ?? '').trim()
     const compare = String(args.compare_video_id ?? '').trim()
+    if (args.events != null && typeof args.events !== 'boolean') return null
+    if (args.track != null && (typeof args.track !== 'string' || !args.track.trim())) return null
     if (roi) out.push('--roi', roi)
+    if (args.events || args.track) out.push('--events')
+    if (args.track) out.push('--track', args.track.trim())
     if (compare) out.push('--compare', compare)
     if (args.fps !== undefined && args.fps !== null) {
       out.push('--fps', String(clampInt(args.fps, 10, 1, 30)))
@@ -4154,9 +4190,9 @@ export function apply(ctx, config) {
     const readAccount = () => {
       try { return JSON.parse(fs.readFileSync(accountPath(), 'utf8')) } catch { return null }
     }
-    const loginCookiePresent = () => {
+    const loginCookiePresent = (cookie = cookiePath()) => {
       try {
-        const raw = fs.readFileSync(cookiePath(), 'utf8')
+        const raw = fs.readFileSync(cookie, 'utf8')
         const now = Math.floor(Date.now() / 1000)
         for (let line of raw.split(/\r?\n/)) {
           if (line.startsWith('#HttpOnly_')) line = line.slice('#HttpOnly_'.length)
@@ -4184,61 +4220,89 @@ export function apply(ctx, config) {
       }
       return { ok: true, state: 'idle', logged_in: loggedIn(), account: loggedIn() ? readAccount() : null }
     }
+    const finishBackup = (entry, restore) => {
+      if (!entry?.backup) return
+      try {
+        if (restore) fs.renameSync(entry.backup, entry.cookie)
+        else fs.rmSync(entry.backup, { force: true })
+        entry.backup = null
+      } catch {}
+    }
     const startLogin = () => {
-      if (DOUYIN_LOGIN_STATE && DOUYIN_LOGIN_STATE.state === 'waiting') return
+      const previous = DOUYIN_LOGIN_STATE
+      if (previous?.state === 'waiting') return
+      finishBackup(previous, previous?.state === 'failed')
+      if (previous?.backup) return
       const qr = qrPath()
       const cookie = cookiePath()
       const stageFile = loginStagePath()
-      try {
-        fs.mkdirSync(path.dirname(qr), { recursive: true })
-        fs.rmSync(qr, { force: true })
-        fs.rmSync(cookie, { force: true })
-        fs.rmSync(stageFile, { force: true })
-      } catch {}
-      const invocation = cliCommand()
+      const entry = { state: 'waiting', startedAt: Date.now(), child: null, out: '', err: '', account: null, cookie, backup: null }
+      DOUYIN_LOGIN_STATE = entry
+      const fail = (message) => {
+        finishBackup(entry, true)
+        entry.state = 'failed'
+        entry.error = String(message || '登录失败').slice(0, 400)
+      }
       // The CLI drives a real Chrome window placed off-screen: headless sessions
       // showed the QR but never received the login cookies after a real scan. A
       // visible window still opens only if Douyin asks for a slider verification.
-      const args = [...invocation.prefix, 'douyin', 'login', '--timeout', '180',
-        '--qr-out', qr, '--status-out', stageFile, '--json']
       let child
       try {
+        fs.mkdirSync(path.dirname(qr), { recursive: true })
+        fs.rmSync(qr, { force: true })
+        fs.rmSync(stageFile, { force: true })
+        const backup = cookie + '.bak-' + process.pid + '-' + Date.now()
+        try {
+          fs.renameSync(cookie, backup)
+          entry.backup = backup
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+        const invocation = cliCommand()
+        const args = [...invocation.prefix, 'douyin', 'login', '--timeout', '180',
+          '--qr-out', qr, '--status-out', stageFile, '--json']
         child = spawn(invocation.command, args, { windowsHide: true, env: managedToolEnv() })
       } catch (e) {
-        DOUYIN_LOGIN_STATE = { state: 'failed', error: String((e && e.message) || e), startedAt: Date.now() }
+        fail((e && e.message) || e)
         return
       }
-      const entry = { state: 'waiting', startedAt: Date.now(), child, out: '', err: '', account: null }
-      DOUYIN_LOGIN_STATE = entry
+      entry.child = child
       try { child.stdin.end() } catch {}
       child.stdout.setEncoding('utf8')
       child.stderr.setEncoding('utf8')
       child.stdout.on('data', (d) => { entry.out = appendCapture(entry.out, d) })
       child.stderr.on('data', (d) => { entry.err = appendCapture(entry.err, d) })
-      const fail = (message) => {
-        if (entry.state !== 'waiting') return
-        entry.state = 'failed'
-        entry.error = String(message || '登录失败').slice(0, 400)
-      }
-      child.on('error', (e) => fail((e && e.message) || '无法启动抖音登录'))
+      let failure = ''
+      child.on('error', (e) => {
+        failure ||= (e && e.message) || '无法启动抖音登录'
+        if (!child.pid && DOUYIN_LOGIN_STATE === entry && entry.state === 'waiting') {
+          clearTimeout(timer)
+          entry.child = null
+          fail(failure)
+        }
+      })
       child.on('close', (code) => {
-        if (entry.state !== 'waiting') return
+        clearTimeout(timer)
+        entry.child = null
+        if (DOUYIN_LOGIN_STATE !== entry) return
         let data = null
         try { data = JSON.parse((entry.out || '').trim() || '{}') } catch { data = null }
-        if (data && data.ok === true) {
+        if (!failure && code === 0 && data?.ok === true && loginCookiePresent(cookie)) {
           entry.state = 'ready'
           entry.account = data.account || null
+          finishBackup(entry, false)
           try { if (entry.account) fs.writeFileSync(accountPath(), JSON.stringify(entry.account), 'utf8') } catch {}
         } else {
-          const message = (data && data.error && (data.error.message || data.error.remedy)) || entry.err.trim() || ('exit code ' + code)
-          fail(message)
+          const message = (data && data.error && (data.error.message || data.error.remedy)) || entry.err.trim() || '未能完成抖音登录，请重试'
+          fail(failure || message)
         }
       })
       const timer = setTimeout(() => {
-        try { killTree(child) } catch {}
-        fail('登录超时，请重新扫码')
+        if (DOUYIN_LOGIN_STATE !== entry) return
+        failure = '登录超时，请重新扫码'
+        // Restore only after the child can no longer write the login file.
+        killTree(child)
       }, 200000)
-      child.on('close', () => clearTimeout(timer))
     }
     webServer.register({
       kind: 'exact',
@@ -4268,8 +4332,9 @@ export function apply(ctx, config) {
         try {
           if (!guardWrite(req, res)) return
           const current = DOUYIN_LOGIN_STATE
-          if (current && current.child) { try { killTree(current.child) } catch {} }
           DOUYIN_LOGIN_STATE = null
+          if (current?.child) killTree(current.child)
+          finishBackup(current, false)
           try {
             fs.rmSync(cookiePath(), { force: true })
             fs.rmSync(accountPath(), { force: true })
@@ -4793,7 +4858,7 @@ export function apply(ctx, config) {
     while (handle === undefined) {
       try {
         // Python's settings writer uses the same exclusive-create lock.
-        handle = fs.openSync(lock, 'wx')
+        handle = openFileLock(lock)
       } catch (error) {
         if (error.code !== 'EEXIST') throw error
         if (Date.now() >= deadline) throw Object.assign(new Error('Settings are being saved. Try again shortly.'), { status: 409 })
@@ -5568,6 +5633,24 @@ function guardWrite(req, res) {
     return { ok: true, text: JSON.stringify({ ok: true, ...snapshot }) }
   }
 
+  // Count only successful short-clip attachments. A follow-up always has
+  // access to more frames. Never retain frames, text, or a source path here.
+  const reviewRounds = new Map()
+  function reviewHint(session, payload, now = Date.now()) {
+    if (!session || !payload.review_hint || !payload.video_id) return payload.review_hint
+    const key = JSON.stringify([session, payload.video_id])
+    const last = reviewRounds.get(key)
+    const rounds = last && now - last.time < 45000 ? last.rounds + 1 : 1
+    reviewRounds.delete(key)
+    reviewRounds.set(key, { time: now, rounds })
+    if (reviewRounds.size > 32) reviewRounds.delete(reviewRounds.keys().next().value)
+    if (rounds < 2) return payload.review_hint
+    if (rounds < 4) {
+      return '已查看 ' + rounds + ' 组画面。已有根据就直接回答。对一闪而过的细节，围绕变化时刻一次对比前后相邻帧，保留目标周围区域。'
+    }
+    return '该短片近期已查看 ' + rounds + ' 组画面。请汇总已有证据并简洁作答，标注不确定处。仅当还缺关键画面时再集中补查，避免重复放大或反复确认。'
+  }
+  __test.reviewHint = reviewHint
   tools.register({
     name: 'video2agent',
     description:
@@ -5582,7 +5665,7 @@ function guardWrite(req, res) {
       + 'read (transcript with timestamps; compare packs 2-10 videos), '
       + 'evidence (a timestamp plus its on-screen text and an optional frame), '
       + 'frames (exact frames, windows, sheets; view:candidates for shots; view:ocr to read a window), '
-      + 'perceive (motion/cut/loop metrics, roi for detail, compare_video_id for before/after), '
+      + 'perceive (motion, cuts, loops, events for fast changes and sound timing, track for motion), '
       + 'admin (list, export, ocr-index, account, douyin, doctor, setup-local-asr only after explicit consent). Call it directly at the top '
       + 'level; in a harness that only exposes run_code, wrap it in run_code (the dock card may not render); never shell out to the CLI. On failure return the error; do not invent content.',
     parameters: {
@@ -5610,8 +5693,8 @@ function guardWrite(req, res) {
         },
         detail: {
           type: 'string',
-          enum: ['digest', 'overview', 'map'],
-          description: 'outline: digest (default, transcript/OCR + 9 keyframes), overview (metadata/status only — use digest to inspect content), or map.',
+          enum: ['digest', 'overview', 'map', 'state'],
+          description: 'outline: digest (default, transcript/OCR + 9 keyframes), overview (metadata), map or state (index counts and source availability without fetching video).',
         },
         view: {
           type: 'string',
@@ -5713,7 +5796,9 @@ function guardWrite(req, res) {
         max_images: { type: 'number', description: 'evidence: image budget for a multi-moment call (1-6).' },
         crop: { type: 'string', description: 'frames: normalized x,y,w,h (0-1).' },
         roi: { type: 'string', description: 'perceive: normalized x,y,w,h (0-1) for higher-detail motion in a region.' },
-        compare_video_id: { type: 'string', description: 'perceive: second video ID for a before/after diff.' },
+        events: { type: 'boolean', description: 'perceive: check quick visual changes and sound onsets within 8 seconds of one video. Set start/end. Verify frames around peaks_ms. Check coverage.' },
+        track: { type: 'string', description: 'perceive: only for a distinctive patch located in the first frame, normalized x,y relative to roi. Implies events. Verify candidate_only identity visually. Stop at lost or ambiguous matches.' },
+        compare_video_id: { type: 'string', description: 'perceive: second video ID for a before/after diff. Omit for events and track.' },
         scale: { type: 'number', description: 'frames: crop upscale 1-3.' },
         start: { type: 'string', description: 'Range start: seconds by default (548), or 548s / 00:09:08 / 548000ms.' },
         end: { type: 'string', description: 'Range end, same units as start (seconds by default).' },
@@ -5721,7 +5806,7 @@ function guardWrite(req, res) {
         count: { type: 'number', description: 'frames: 1-8 frames (use count:1 only when counting, reading small UI, or confirming an ambiguous tile); outline: 1-16 keyframes (default 9).' },
         fps: { type: 'number', description: 'frames window 1-8; perceive 1-30.' },
         max_frames: { type: 'number', description: 'perceive: decode cap (100-40000).' },
-        brief: { type: 'boolean', description: 'perceive: ~340-token survey (cuts + 4 moments).' },
+        brief: { type: 'boolean', description: 'perceive: cuts + 4 moments in surveys. Explicit event review stays detailed.' },
         max: { type: 'number', description: 'frames window: frame cap (1-15, or up to 16 with sheet:true).' },
         mode: { type: 'string', enum: ['uniform', 'change'], description: 'frames window: uniform or change.' },
         sheet: { type: 'boolean', description: 'frames: pack range or comma-at timestamps into 1 labelled image (up to 16 tiles; start/end >5s covers the whole range). Always set true for multi-frame scans unless you want multiple image attachments. For long videos, 2-3 range sheets suffice to survey or confirm absence — do not slice endlessly.' },
@@ -6113,6 +6198,9 @@ function guardWrite(req, res) {
                 if (Array.isArray(parsed.image_frame_ms)) parsed.image_frame_ms = parsed.image_frame_ms.slice(0, attachedImagePaths.length)
               }
               parsed.image_count = shown.length
+              if (cliCommand === 'frames' && parsed.review_hint && attachedImagePaths.length === shown.length) {
+                parsed.review_hint = reviewHint(sessionId, parsed)
+              }
             }
             // Defensive: older/newer batch payloads may carry per-moment images.
             if (Array.isArray(parsed.moments)) {
@@ -6174,7 +6262,7 @@ function guardWrite(req, res) {
       ctx.systemPrompt.section({
         name: 'video2agent:routing',
         order: 1950,
-        text: () => (readMergedSettings().enabled ? HARD_ROUTING_PROMPT : ''),
+        text: () => (readMergedSettings().enabled ? VIDEO_ROUTING_PROMPT : ''),
       })
     } catch (e) {
       ctx.logger?.info?.('[dsh-video2agent] routing prompt skipped: ' + (e?.message || e))

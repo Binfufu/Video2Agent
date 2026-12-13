@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import tempfile
@@ -131,7 +132,8 @@ class AnalyzeFailureStatusTest(unittest.TestCase):
         source = cfg.home / "sample.mp4"
         subprocess.run(
             ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
-             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True,
+             "-c:v", "mpeg4" if os.getenv("V2A_TEST_PYAV_FIXTURES") == "1" else "libx264",
+             "-pix_fmt", "yuv420p", str(source)], check=True,
         )
         source.with_suffix(".srt").write_text(
             "1\n00:00:00,200 --> 00:00:03,800\noriginal salmon transcript\n", encoding="utf-8",

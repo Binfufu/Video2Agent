@@ -863,7 +863,7 @@ class Database:
     def search_segments(self, match_query: str, video_id: str | None = None, limit: int = 20,
                         video_ids: list[str] | None = None,
                         start_ms: int | None = None, end_ms: int | None = None, *,
-                        ready_only: bool = False) -> list[dict[str, Any]]:
+                        ready_only: bool = False, sources: list[str] | None = None) -> list[dict[str, Any]]:
         sql = ("SELECT s.*, bm25(segment_fts) AS rank FROM segment_fts "
                "JOIN segments s ON s.id=segment_fts.segment_id WHERE segment_fts MATCH ?")
         params: list[Any] = [match_query]
@@ -885,6 +885,9 @@ class Database:
         if end_ms is not None:
             sql += " AND s.start_ms<=?"
             params.append(int(end_ms))
+        if sources:
+            sql += " AND s.source IN (%s)" % ",".join("?" * len(sources))
+            params.extend(sources)
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         rows = self.all(sql, params)

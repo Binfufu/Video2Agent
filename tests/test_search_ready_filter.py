@@ -52,6 +52,37 @@ class SearchReadyFilterTest(unittest.TestCase):
         ids = {r.get("video_id") for r in result.get("results") or []}
         self.assertNotIn("vid_failed", ids)
 
+    def test_timestamp_selects_only_requested_evidence_before_ranking(self):
+        with Database(self.cfg.db_path) as db:
+            db.insert_segments("vid_ready", [{
+                "start_ms": 1000, "end_ms": 3000, "text": "voice", "source": "cloud_asr",
+            }])
+            db.insert_ocr_tracks("vid_ready", [{
+                "start_ms": 1000, "end_ms": 3000, "text": "onboard",
+            }])
+        for modality, expected in ((None, "cloud_asr"), ("caption", "caption"),
+                                   ("asr", "cloud_asr"), ("ocr_track", "ocr_track")):
+            with self.subTest(modality=modality):
+                result = search(self.cfg, "00:00:02", video_id="vid_ready",
+                                modalities=[modality] if modality else None)
+                self.assertEqual([row["source"] for row in result["results"]], [expected])
+
+    def test_fuzzy_only_spends_budget_on_requested_source_and_time(self):
+        # Simulate incomplete tokens so only the fallback can find this phrase.
+        with Database(self.cfg.db_path) as db:
+            db.insert_segments("vid_ready", [
+                {"start_ms": 5000 + i * 1000, "end_ms": 5900 + i * 1000,
+                 "source": source, "text": "luminous archway", "tokens": "unrelated"}
+                for i, source in enumerate(["caption"] * 16 + ["asr"] * 17)
+            ])
+        for start in (None, 37000):
+            with self.subTest(start=start):
+                result = search(self.cfg, "luminous archway", video_id="vid_ready",
+                                modalities=["asr"], limit=1, start_ms=start)
+                self.assertEqual([r["source"] for r in result["results"]], ["asr"])
+                self.assertGreaterEqual(result["results"][0]["start_ms"], start or 0)
+                self.assertIn("FUZZY_FALLBACK", {w["code"] for w in result["warnings"]})
+
 
 class SearchPoolNotStarvedTest(unittest.TestCase):
     """Stale non-ready rows must not fill the FTS pool and hide ready hits.
@@ -202,6 +233,11 @@ class LargeLibrarySearchTest(unittest.TestCase):
                 "start_ms": 6000, "end_ms": 8000, "source": "caption",
                 "text": "电容耦合", "tokens": tokens_for_search("电容耦合"),
             }])
+            db.insert_segments("vid_cap000", [
+                {"start_ms": 14000 + i * 3000, "end_ms": 16000 + i * 3000, "source": source,
+                 "text": "electromagnetism " + source, "tokens": "electromagnetism"}
+                for i, source in enumerate(("caption", "asr", "cloud_asr"))
+            ])
             db.insert_ocr_tracks("vid_cap000", [{
                 "start_ms": 10000, "end_ms": 12000,
                 "text": "SubRip", "tokens": tokens_for_search("SubRip"),
@@ -232,6 +268,40 @@ class LargeLibrarySearchTest(unittest.TestCase):
                 self.assertNotIn("SEARCH_TARGETS_CAPPED", {w["code"] for w in result["warnings"]})
                 self.assertEqual(result["visual_index"]["sampled_videos"], 200)
                 self.assertEqual(result["visual_index"]["total_videos"], 201)
+
+    def test_indexed_modality_aliases_find_the_oldest_video(self):
+        for query, modality, sources in (
+            ("电容耦合", "segment", {"caption"}),
+            ("electromagnetism", "caption", {"caption"}),
+            ("electromagnetism", "asr", {"asr", "cloud_asr"}),
+            ("SubRip", "ocr_track", {"ocr_track"}),
+            ("外接屏幕", "video_meta", {"video_meta"}),
+        ):
+            with self.subTest(modality=modality):
+                result = search(self.cfg, query, modalities=[modality], limit=5)
+                self.assertEqual({hit["video_id"] for hit in result["results"]}, {"vid_cap000"})
+                self.assertEqual({hit["source"] for hit in result["results"]}, sources)
+                self.assertNotIn("SEARCH_TARGETS_CAPPED", {w["code"] for w in result["warnings"]})
+
+    def test_aliases_respect_time_and_source_with_one_result(self):
+        for query, alias, start, end, source in (
+            ("电容耦合", "segment", 6000, 8000, "caption"),
+            ("电容耦合", "caption", 6000, 8000, "caption"),
+            ("electromagnetism", "asr", 17000, 19000, "asr"),
+            ("electromagnetism", "asr", 20000, 22000, "cloud_asr"),
+            ("SubRip", "ocr_track", 10000, 12000, "ocr_track"),
+            ("外接屏幕", "video_meta", None, None, "video_meta"),
+        ):
+            with self.subTest(alias=alias, source=source):
+                result = search(self.cfg, query, modalities=[alias], limit=1, start_ms=start, end_ms=end)
+                self.assertEqual([(r["video_id"], r["source"]) for r in result["results"]],
+                                 [("vid_cap000", source)])
+                self.assertNotIn("SEARCH_TARGETS_CAPPED", {w["code"] for w in result["warnings"]})
+        for alias, start in (("asr", 14000), ("caption", 17000)):
+            with self.subTest(excluded=alias):
+                result = search(self.cfg, "electromagnetism", modalities=[alias], limit=1,
+                                start_ms=start, end_ms=start + 2000)
+                self.assertEqual(result["results"], [])
 
 
 if __name__ == "__main__":

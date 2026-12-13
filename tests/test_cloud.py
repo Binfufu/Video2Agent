@@ -42,6 +42,20 @@ class CloudTest(unittest.TestCase):
             cloud.save_key(self.cfg, "bad key")
         self.assertEqual(ctx.exception.code, "E_CLOUD_KEY")
 
+    def test_unavailable_dpapi_leaves_previous_secret_intact(self):
+        secret = Path(self.tmp.name) / "secrets" / "cloud.bin"
+        secret.parent.mkdir(exist_ok=True)
+        secret.write_bytes(b"previous-ciphertext")
+        key = "sk-" + "test" * 10
+        with patch.object(cloud, "_secret_backend", return_value="dpapi"), \
+             patch.object(cloud, "_dpapi", side_effect=FileNotFoundError(2, "profile unavailable")):
+            with self.assertRaises(Video2AgentError) as error:
+                cloud.save_key(self.cfg, key)
+        self.assertEqual(error.exception.code, "E_CLOUD_SECRET_STORE")
+        self.assertNotIn(key, str(error.exception.as_dict()))
+        self.assertEqual(secret.read_bytes(), b"previous-ciphertext")
+        self.assertEqual(list(secret.parent.iterdir()), [secret])
+
     @unittest.skipUnless(os.name == "nt", "requires the Windows DPAPI secret store")
     def test_custom_provider_models_and_switch_clears_key(self):
         key = "custom-provider-key-1234567890"

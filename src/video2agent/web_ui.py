@@ -34,8 +34,8 @@ _MAX_BODY_BYTES = 64 * 1024
 _INSTALL_ALLOWLIST: dict[str, str] = {
     "asr": f"video2agent[asr]=={__version__}",
     "fast-asr": f"video2agent[fast-asr]=={__version__}",
-    "ocr": "video2agent[ocr]",
-    "browser": "video2agent[browser]",
+    "ocr": f"video2agent[ocr]=={__version__}",
+    "browser": f"video2agent[browser]=={__version__}",
 }
 
 def _subprocess_kwargs() -> dict[str, Any]:
@@ -1118,6 +1118,7 @@ _HTML_TEMPLATE = """<!doctype html>
         loggedIn: "Signed in",
         loggedOut: "Not signed in",
         startQr: "Scan QR to Sign In",
+        qrExpired: "QR code expired",
         dyLoginBtn: "Open Browser to Sign In",
         dyLoggingIn: "Waiting for browser login...",
         logout: "Sign Out",
@@ -1240,6 +1241,7 @@ _HTML_TEMPLATE = """<!doctype html>
         loggedIn: "已登录",
         loggedOut: "未登录",
         startQr: "扫码登录",
+        qrExpired: "二维码已过期",
         dyLoginBtn: "打开浏览器登录",
         dyLoggingIn: "正在等待浏览器完成登录…",
         logout: "退出登录",
@@ -1955,7 +1957,7 @@ _HTML_TEMPLATE = """<!doctype html>
           if (res.state === "expired") {
             appState.biliQr = null;
             appState.biliKey = "";
-            appState.msg.accounts = { kind: "warn", text: "QR expired" };
+            appState.msg.accounts = { kind: "warn", text: t("qrExpired") };
             render();
             return;
           }

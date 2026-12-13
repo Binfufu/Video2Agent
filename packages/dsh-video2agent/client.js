@@ -577,48 +577,55 @@ window.__ModuleLoader__.load({
     // optimistic SETTINGS made a failed key invisible: the next save compared
     // against its own failed value and never re-sent it.
     let SETTINGS_ACKED = null
+    let SETTINGS_REV = 0
+    const SETTINGS_KEY_REV = new Map()
     // ui-settings.json exists but is unparseable: reads fail, but a write
     // replaces the file, so saving must stay possible.
     let SETTINGS_CORRUPT = false
 
     async function saveSettings(next, sync = true) {
-      // Merge over the current settings for the local UI, but POST only the keys
-      // that actually changed. Posting the merged SETTINGS froze every Config
-      // key into ui-settings.json on the first save.
-      const before = { ...(SETTINGS_ACKED || SETTINGS || {}) }
-      SETTINGS = { ...DEFAULT_SETTINGS, ...(SETTINGS || {}), ...(next || {}) }
-      const patch = {}
-      for (const [key, value] of Object.entries(next || {})) {
-        if (JSON.stringify(before[key]) !== JSON.stringify(value)) patch[key] = value
-      }
+      const intent = { ...next }
+      const revision = ++SETTINGS_REV
+      for (const key of Object.keys(intent)) SETTINGS_KEY_REV.set(key, revision)
+      const current = getSettings()
+      SETTINGS_ACKED ??= { ...current }
+      SETTINGS = { ...current, ...intent }
       try {
         if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(SETTINGS))
       } catch {}
       for (const fn of SETTINGS_LISTENERS) fn(SETTINGS)
-      if (!sync) return true
-      if (!Object.keys(patch).length) return true
+      if (!sync || !Object.keys(intent).length) return true
       const task = SETTINGS_SAVE_CHAIN.then(async () => {
-      try {
-        const response = await fetch(SETTINGS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-        })
-        if (!response.ok) return false
-        // The Host returns the merged settings. Applying that response is what
-        // keeps a cache-limit change from resetting an unrelated field.
-        let saved = null
-        try { saved = await response.json() } catch {}
-        if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-          SETTINGS = { ...DEFAULT_SETTINGS, ...saved }
-          SETTINGS_ACKED = { ...SETTINGS }
-          try {
-            if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(SETTINGS))
-          } catch {}
-          for (const fn of SETTINGS_LISTENERS) fn(SETTINGS)
+        // Compare the queued edit with what the preceding save acknowledged.
+        // Only send changed keys so inherited Config values stay live.
+        const patch = {}
+        for (const [key, value] of Object.entries(intent)) {
+          if (JSON.stringify(SETTINGS_ACKED[key]) !== JSON.stringify(value)) patch[key] = value
         }
-        return true
-      } catch { return false }
+        if (!Object.keys(patch).length) return true
+        try {
+          const response = await fetch(SETTINGS_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          })
+          if (!response.ok) return false
+          let saved = null
+          try { saved = await response.json() } catch {}
+          if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+            SETTINGS_ACKED = { ...DEFAULT_SETTINGS, ...saved }
+            const merged = { ...SETTINGS_ACKED }
+            for (const [key, editedAt] of SETTINGS_KEY_REV) {
+              if (editedAt > revision) merged[key] = SETTINGS[key]
+            }
+            SETTINGS = merged
+            try {
+              if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(SETTINGS))
+            } catch {}
+            for (const fn of SETTINGS_LISTENERS) fn(SETTINGS)
+          }
+          return true
+        } catch { return false }
       })
       SETTINGS_SAVE_CHAIN = task.catch(() => {})
       return task
@@ -1762,10 +1769,11 @@ window.__ModuleLoader__.load({
     function ErrorCard(props) {
       const data = props.data || {}
       const err = data.error || {}
+      const label = err.code === 'E_SPAWN' ? '启动失败' : ''
       return h('div', { 'data-vp-card': '', 'data-vp-tone': 'error' },
         h('div', { 'data-vp-head': '' },
           h('div', { 'data-vp-kicker': '' }, h('span', { 'data-vp-dot': 'err' }), 'VIDEO2AGENT · 未完成'),
-          err.code ? h('span', { 'data-vp-chip': '', 'data-vp-chip-tone': 'err' }, String(err.code)) : null
+          label ? h('span', { 'data-vp-chip': '', 'data-vp-chip-tone': 'err' }, label) : null
         ),
         h('div', { 'data-vp-title': '' }, err.message || 'Video2Agent failed'),
         err.remedy
@@ -2425,6 +2433,7 @@ window.__ModuleLoader__.load({
       // draft: only sync while the draft is clean, and clear the flag once the
       // pending patch has been saved.
       const draftDirty = React.useRef(false)
+      const draftRev = React.useRef(0)
       // A failed patch must be retried by the next save; dropping it made the
       // next unrelated success silently revert the failed field on the server.
       const failedUi = React.useRef({})
@@ -2872,15 +2881,20 @@ window.__ModuleLoader__.load({
           return
         }
         const outgoing = { ...failedUi.current, ...body }
-        const ok = await saveSettings(outgoing)
+        failedUi.current = {}
+        const revision = draftRev.current
+        const write = saveSettings(outgoing)
+        const saveRev = SETTINGS_REV
+        const ok = await write
         if (ok) {
+          if (revision !== draftRev.current || Object.keys(failedUi.current).length) return
           if (SETTINGS_CORRUPT) {
             // The save rewrote the corrupt file: clear the banner by re-reading.
             SETTINGS_CORRUPT = false
             hydrateSettings()
           }
-          failedUi.current = {}
           draftDirty.current = false
+          setDraft(getSettings())
           setSaveState('saved')
           // Only a badge that still says "saved" may go idle. A bare timeout
           // cleared a later 保存失败 after its own 1.2s, so the page said
@@ -2895,15 +2909,17 @@ window.__ModuleLoader__.load({
           // left the control showing the new value while the server still had the
           // old one: the user thought the change was saved. Keep the patch too,
           // so the next save retries it instead of silently dropping it.
-          failedUi.current = { ...failedUi.current, ...body }
-          setSaveState('error')
+          for (const [key, value] of Object.entries(outgoing)) {
+            if (SETTINGS_KEY_REV.get(key) === saveRev) failedUi.current[key] = value
+          }
+          if (Object.keys(failedUi.current).length) setSaveState('error')
         }
       }
       persistUiRef.current = persistUi
       const updateUi = (patch) => {
-        const next = { ...draft, ...patch }
+        draftRev.current++
         draftDirty.current = true
-        setDraft(next)
+        setDraft((current) => ({ ...current, ...patch }))
         // Accumulate: two controls changed inside the 300ms window used to post
         // only the last key, so the first change looked saved and reverted on
         // reload. persistUi already sends only the keys in its argument.

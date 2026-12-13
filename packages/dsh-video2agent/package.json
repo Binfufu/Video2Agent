@@ -1,6 +1,6 @@
 {
   "name": "dsh-video2agent",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": false,
   "description": "Search and analyze YouTube, Bilibili, Douyin, and local videos with timecoded evidence.",
   "type": "module",
@@ -27,7 +27,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-tool"
       ]
     }
@@ -46,8 +46,8 @@
   "license": "Apache-2.0",
   "engines": { "node": ">=22" },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-rc.1 <0.3.0-0",
-    "@deepseek-ai/schemastery": "~3.18.5"
+    "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.3.1-0",
+    "@deepseek-ai/schemastery": "~3.18.5 || ~3.20.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": { "optional": true },

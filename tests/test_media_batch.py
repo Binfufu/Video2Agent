@@ -39,6 +39,22 @@ class BatchFrameTests(unittest.TestCase):
 
 @patch("video2agent.media.require_media_tool", return_value="ffmpeg")
 class BatchSeekTests(unittest.TestCase):
+    def test_distant_groups_share_only_local_seeks(self, _resolve):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(cmd, **_kwargs):
+                self.assertEqual(cmd.count("-i"), 2)
+                self.assertEqual([cmd[k+1] for k, v in enumerate(cmd) if v == "-map"],
+                                 ["0:v:0", "0:v:0", "1:v:0", "1:v:0"])
+                self.assertEqual([cmd[k+1] for k, v in enumerate(cmd) if v == "-ss"],
+                                 ["0.000", "18.000", "0.300", "0.350", "2.000", "2.100"])
+                for i in range(1, 5):
+                    (Path(tmp) / f"batch_300_{i:04d}.jpg").write_bytes(b"complete")
+                return SimpleNamespace(ok=True)
+
+            with patch("video2agent.media.run", side_effect=run):
+                result = extract_frames_batch(FIXTURE, [350, 300, 20000, 20100], tmp)
+            self.assertEqual(list(result), [300, 350, 20000, 20100])
+
     def test_partial_shared_output_retries_with_independent_seeks(self, _resolve):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = [Path(tmp) / f"near_3000_{i:04d}.jpg" for i in (1, 2)]

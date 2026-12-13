@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero-brand.png" alt="Video2Agent — 让任意 AI Agent 拥有视频检索与原帧核对能力，支持 MCP、DSH 插件与 CLI" width="100%">
+  <img src="docs/assets/video2agent-hero.svg" alt="Video2Agent，晨光映照山湖，四张视频截图依次滑入绿色书本" width="100%">
 </p>
 
 <p align="center">
@@ -15,11 +15,26 @@
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab">
 </p>
 
-<h1 align="center">让任意 AI Agent 拥有视频检索与原帧核对能力。</h1>
+<h1 align="center">让任意 AI Agent 都能看懂视频。<br>Flash 也能比肩 GPT‑6.3 Astra？</h1>
 
-<p align="center">
-  <b>本地优先的视频检索与取证引擎</b>，支持 <b>B 站、抖音、YouTube 与本地视频/录屏</b>。既可通过标准 <b>MCP 服务</b>接入 Claude Code、Cursor、Codex、VS Code、Windsurf、Cline、Cherry Studio、Antigravity 及任意 MCP 客户端，也提供原生 <b>DSH 插件</b>与 <b>CLI</b>。看长视频、盘活吃灰收藏夹、1–10 条教程横向对比、排查本地录屏，先秒读字幕与文字索引，按需拉回原片帧核对（省 <b>~99% tokens</b>，免显卡与 Docker）。
-</p>
+把 B 站、抖音、YouTube 链接或本地录屏交给 Agent。你可以对比收藏的教程，追问课堂上的一句话，也可以逐帧查看界面变化。支持 MCP 和 DSH 原生插件。
+
+**在两道实拍动作题上，搭配 Video2Agent 的 DeepSeek V4.1 Flash 视频理解能力比肩 GPT‑6.3 Astra。** 从狗钻出隧道的方向，到鹰收拢双翅的时刻，两边都答对了。[三段无声实拍内部对照](docs/video-comparison-070.md)合计，Flash 得 **11/12**，Astra 得 **12/12**。Flash 看错了微小水滴飞出的方向。
+
+**狗从隧道哪一端钻出来？接下来往哪边跳？**
+
+| 3.8 秒 · 向左跑 | 5.2 秒 · 从右端钻出 | 6.2 秒 · 向右越过横杆 |
+| :---: | :---: | :---: |
+| ![狗在黄色隧道后方向左跑](docs/assets/agility-3800.jpg) | ![狗从隧道右端钻出，前爪着地](docs/assets/agility-5200.jpg) | ![狗向右跃过横杆](docs/assets/agility-6200.jpg) |
+
+<sub>Video2Agent 实测取帧，时间从片段开头算。[犬类障碍赛原片](https://commons.wikimedia.org/wiki/File:Dog-agility-06-05-28-luz-stp.ogv)自 16.5 秒起节选、转码并截图 · Eric Larson / Agility Vision · [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/)</sub>
+
+> **拿已入库的录屏试试**
+> 「我点保存之后，页面上最先变化的是什么？给我时间和对应画面。」
+
+在 0.7.0 中，你还可以先问「这条视频已有多少段字幕、多少张画面？本机还有原片吗？」查询状态时无需下载或解码视频。记录数量无法说明某个时刻是否已经覆盖。
+
+**动作太快，看不清先后？** 试试「第 8 到 11 秒，提示音响起之前按钮已经变色了吗？把变化前后的画面给我看。」Agent 可以先找变化最明显的时刻，再按原始帧时间核对最多 8 秒的画面和突发声音。也可以跟踪一小块清晰的图案。图案被遮挡或出现多个相似目标时，跟踪可能提前停止。声音变化本身无法证明声音的来源。
 
 <p align="center">
   <a href="#快速上手">30 秒上手 (MCP)</a> ·
@@ -29,12 +44,6 @@
   <a href="#原生-dsh-插件与命令行">DSH 插件与 CLI</a> ·
   <a href="#工作原理">工作原理</a> ·
   <a href="#文档">文档</a>
-</p>
-
-<p align="center">
-  <img src="docs/assets/marketplace-card.png" alt="Video2Agent：盘活吃灰收藏夹，多平台视频检索、1–10 条对比与原片同帧核对" width="900">
-  <br>
-  <sub><b>字幕优先，按需看图</b> — 有字幕的视频秒级可读，需要看画面细节时再按时间码截取精确原帧。</sub>
 </p>
 
 ---
@@ -127,6 +136,12 @@ video2agent ui
 ---
 
 <h2 id="为什么选择-video2agent">为什么选择 Video2Agent</h2>
+
+<p align="center">
+  <img src="docs/assets/marketplace-card.png" alt="Video2Agent：盘活吃灰收藏夹，多平台视频检索、1–10 条对比与原片同帧核对" width="900">
+  <br>
+  <sub><b>字幕优先，按需看图</b> — 有字幕的视频秒级可读，需要看画面细节时再按时间码截取精确原帧。</sub>
+</p>
 
 收藏夹里的教程、评测、长演讲越攒越多，市面上的工具却常卡在两个极端：**纯文字字幕总结**看不见 PPT、代码和表格；**直接塞视频帧给大模型**又太费 token，长视频经常截断或静默空返回。
 

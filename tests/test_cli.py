@@ -23,6 +23,33 @@ def run_cli(args, home):
 
 
 class CliTests(unittest.TestCase):
+    def test_search_resolves_platform_video_references(self):
+        from video2agent.config import load_config
+        from video2agent.db import Database
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp))
+            bv_id = "BV1xx411c7mD"
+            url = f"https://www.bilibili.com/video/{bv_id}"
+            vid = "vid_search_ref"
+            with Database(cfg.db_path) as db:
+                db.upsert_video({"id": vid, "source_kind": "url", "source_uri": url,
+                                 "title": "Demo", "status": "ready"})
+                db.insert_segments(vid, [{"start_ms": 0, "end_ms": 1000, "source": "caption",
+                                          "text": "Magnetic resonance", "tokens": "magnetic resonance"}])
+            for ref, extra_args in ((bv_id, []), (url, ["--queries", "resonance"])):
+                with self.subTest(ref=ref):
+                    p = run_cli(["search", "magnetic", "--video", ref, *extra_args, "--json"], cfg.home)
+                    self.assertEqual(p.returncode, 0, p.stdout or p.stderr)
+                    data = json.loads(p.stdout)
+                    self.assertEqual([hit["video_id"] for hit in data["results"]], [vid])
+                    if extra_args:
+                        self.assertEqual(data["queries"], ["magnetic", "resonance"])
+
+    def test_dsh_reference_shows_pypi_install(self):
+        reference = (ROOT / "skills" / "video2agent" / "references" / "dsh.md").read_text(encoding="utf-8")
+        self.assertIn("~~~bash\npip install video2agent\nvideo2agent doctor\n~~~", reference)
+
     @unittest.skipUnless(FIXTURE.exists(), "fixture missing")
     def test_ingest_search_evidence_export(self):
         with tempfile.TemporaryDirectory() as tmp:

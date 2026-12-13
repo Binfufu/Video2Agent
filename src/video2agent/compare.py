@@ -109,7 +109,7 @@ def compare_videos(
             remaining = max(0, remaining - chars)
             aspect_rows: list[dict[str, Any]] = []
             for aspect in aspects:
-                result = search(cfg, aspect, video_id=video_id, limit=per_video)
+                result = search(cfg, aspect, video_id=video_id, limit=per_video, modalities=["transcript", "ocr"])
                 hits = [r for r in (result.get("results") or [])
                         if r.get("source") != "video_meta"]
                 aspect_rows.append({

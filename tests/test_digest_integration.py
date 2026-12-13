@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -78,7 +79,9 @@ class DigestIntegrationTests(unittest.TestCase):
             data = digest(cfg, VID + "_sample", max_chars=600)
             self.assertTrue(data["transcript_truncated"])
             self.assertGreater(data["next_start_ms"], 0)
-            self.assertIn("DIGEST_SAMPLED", [w["code"] for w in data["warnings"]])
+            message = next(w["message"] for w in data["warnings"] if w["code"] == "DIGEST_SAMPLED")
+            self.assertIn("先按关键词检索", message)
+            self.assertNotIn("find(", message)
 
     def test_compact_uses_lines_and_is_smaller(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,7 +164,8 @@ class DigestIntegrationTests(unittest.TestCase):
                 shutil.which("ffmpeg"), "-y", "-v", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=64x36:d=3",
                 "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
-                "-shortest", "-c:v", "libx264", "-c:a", "aac", str(media),
+                "-shortest", "-c:v", "mpeg4" if os.getenv("V2A_TEST_PYAV_FIXTURES") == "1" else "libx264",
+                "-c:a", "aac", str(media),
             ], timeout=120)
             self.assertTrue(res.ok and media.exists(), res.stderr[-300:])
             cfg = load_config(Path(tmp))

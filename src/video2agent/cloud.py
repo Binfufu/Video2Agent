@@ -441,7 +441,14 @@ def save_key(cfg: Config, key: str) -> dict[str, Any]:
     if backend == "dpapi":
         path = _secret_path(cfg)
         path.parent.mkdir(parents=True, exist_ok=True)
-        encrypted = _dpapi(key.encode("utf-8"), protect=True)
+        try:
+            encrypted = _dpapi(key.encode("utf-8"), protect=True)
+        except OSError as exc:
+            raise Video2AgentError(
+                "E_CLOUD_SECRET_STORE",
+                "当前 Windows 用户无法使用系统加密服务，新密钥未保存。",
+                "请在已登录的 Windows 用户会话中重试，或通过 VIDEO2AGENT_CLOUD_API_KEY 提供密钥。",
+            ) from exc
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(encrypted)
         try:

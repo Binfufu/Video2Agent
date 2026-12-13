@@ -8,13 +8,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import requests
 
-from video2agent import local_models, web_ui
+from video2agent import __version__, local_models, web_ui
 from video2agent.config import load_config
 from video2agent.ui_settings import patch_ui_settings, read_ui_settings
 from video2agent.util import Video2AgentError
@@ -45,7 +46,7 @@ class InstallerTests(unittest.TestCase):
         self.pip.assert_called_with("pip")
         self.uv.assert_not_called()
         self.run.assert_called_once_with(
-            [sys.executable, "-m", "pip", "install", "video2agent[ocr]"],
+            [sys.executable, "-m", "pip", "install", f"video2agent[ocr]=={__version__}"],
             capture_output=True, text=True, timeout=300, **web_ui._subprocess_kwargs(),
         )
 
@@ -57,7 +58,7 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(self.finish_install("browser")["ok"])
         self.uv.assert_called_with("uv")
         self.run.assert_called_once_with(
-            [uv, "pip", "install", "--python", sys.executable, "video2agent[browser]"],
+            [uv, "pip", "install", "--python", sys.executable, f"video2agent[browser]=={__version__}"],
             capture_output=True, text=True, timeout=300, **web_ui._subprocess_kwargs(),
         )
 
@@ -163,6 +164,41 @@ class ModelTaskTests(unittest.TestCase):
 
 
 class UiSettingsTests(unittest.TestCase):
+    def test_bilibili_qr_expiry_uses_a_bilingual_message(self) -> None:
+        html = web_ui._render_html(token="test-token", default_lang="zh")
+        self.assertIn('qrExpired: "QR code expired"', html)
+        self.assertIn('qrExpired: "二维码已过期"', html)
+        expiry = html.split('if (res.state === "expired") {', 1)[1].split("return;", 1)[0]
+        self.assertIn('text: t("qrExpired")', expiry)
+
+    def test_old_live_settings_lock_is_not_reclaimed(self):
+        from video2agent.ui_settings import _stale_settings_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "ui-settings.json.lock"
+            lock.write_text(f"{os.getpid()}:0")
+            os.utime(lock, (1, 1))
+            self.assertFalse(_stale_settings_lock(lock))
+
+    def test_patch_recovers_abandoned_settings_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp))
+            lock = cfg.home / "ui-settings.json.lock"
+            for age, owner in ((2, "12345:1700000000000"), (31, "")):
+                with self.subTest(age=age):
+                    lock.write_text(owner, encoding="ascii")
+                    mtime = time.time() - age
+                    os.utime(lock, (mtime, mtime))
+                    with patch("video2agent.util.pid_alive", return_value=False) as alive:
+                        saved = patch_ui_settings(cfg, {"cacheDays": age})
+                    if owner:
+                        alive.assert_called_once_with(12345)
+                    else:
+                        alive.assert_not_called()
+                    self.assertEqual(saved["cacheDays"], age)
+                    self.assertEqual(read_ui_settings(cfg), saved)
+                    self.assertFalse(list(cfg.home.glob("ui-settings.json.lock.stale-*")))
+                    self.assertFalse(lock.exists())
+
     def test_local_first_panel_order_and_single_optional_cloud_card(self) -> None:
         html = web_ui._render_html(token="test-token", default_lang="zh")
         self.assertLess(html.index('id="environment"'), html.index('id="models"'))

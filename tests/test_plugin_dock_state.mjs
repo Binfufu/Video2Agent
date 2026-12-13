@@ -1259,6 +1259,57 @@ expect(narrowMedia.includes('[data-vp-queue-ring-wrap],[data-vp-queue-ring]{widt
   unmount(page)
 }
 
+// A toggle back to the acknowledged value still needs a POST after the pending
+// toggle settles. Check both while the new edit is debouncing and after it queues.
+for (const debounceElapsed of [false, true]) {
+  const replies = []
+  const posts = []
+  let saved = { enabled: true }
+  const payload = (body) => ({ ok: true, status: 200, json: async () => body })
+  fetchImpl = async (url, opts) => {
+    if (url === '/api/video2agent/settings') {
+      if (opts?.method !== 'POST') return payload(saved)
+      const body = JSON.parse(opts.body)
+      posts.push(body)
+      return new Promise((resolve) => replies.push(() => {
+        saved = { ...saved, ...body }
+        resolve(payload(saved))
+      }))
+    }
+    return payload({ ok: true })
+  }
+  context.window.localStorage = context.localStorage
+  const page = mount(settingsPage, {})
+  await flush()
+  const toggle = () => {
+    const row = collectByAttr(page.tree, 'data-vp-settings-row').find((node) => textOf(node).includes('显示处理卡片'))
+    return collectByAttr(row, 'checked').find((node) => node.type === 'input')
+  }
+  const storedEnabled = () => JSON.parse(storage.get('video2agent.settings.v1')).enabled
+  expect(toggle().props.checked === true, 'processing cards must start enabled')
+  toggle().props.onChange({ target: { checked: false } })
+  await advance(300)
+  expect(posts.length === 1 && posts[0].enabled === false, 'first toggle must send false')
+  expect(storedEnabled() === false, 'first toggle must persist optimistically')
+  toggle().props.onChange({ target: { checked: true } })
+  if (debounceElapsed) {
+    await advance(300)
+    expect(storedEnabled() === true, 'second toggle must persist before the first response')
+  }
+  replies.shift()()
+  await flush()
+  expect(toggle().props.checked === true, 'first response reverted a newer edit')
+  if (debounceElapsed) expect(storedEnabled() === true, 'first response reverted local storage')
+  else await advance(300)
+  expect(posts.length === 2 && posts[1].enabled === true, 'second toggle must send true after false is acknowledged')
+  replies.shift()()
+  await flush()
+  expect(saved.enabled === true && storedEnabled() === true && toggle().props.checked === true,
+    'the final toggle must agree across server, local storage, and the control')
+  unmount(page)
+  delete context.window.localStorage
+}
+
 // 6. A late JobCard poll must not turn the turn-end wrap-up back into 正在处理.
 // The card keeps polling until it unmounts; one more publish after closeLive
 // used to reset the phase, cancel the 3s exit timer and leave the card up until

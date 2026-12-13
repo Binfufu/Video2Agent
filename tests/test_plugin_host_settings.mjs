@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -73,6 +74,46 @@ assert.equal(JSON.parse(expiredLogin.body).logged_in, false, 'an expired Douyin 
 fs.writeFileSync(douyinCookieFile, '.douyin.com\tTRUE\t/\tFALSE\t' + (Math.floor(Date.now() / 1000) + 3600) + '\tsessionid\tfresh\n')
 const freshLogin = await call('GET', undefined, { path: '/api/video2agent/douyin-login/status' })
 assert.equal(JSON.parse(freshLogin.body).logged_in, true, 'a live Douyin session cookie must show as logged in')
+{
+  const statusPath = '/api/video2agent/douyin-login/status'
+  const startAndWait = async () => {
+    const start = await call('POST', '{}', { path: '/api/video2agent/douyin-login/start' })
+    assert.equal(start.status, 200)
+    let status = JSON.parse(start.body)
+    for (let i = 0; status.state === 'waiting' && i < 100; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      status = JSON.parse((await call('GET', undefined, { path: statusPath })).body)
+    }
+    return status
+  }
+  const previous = fs.readFileSync(douyinCookieFile, 'utf8')
+  const status = await startAndWait()
+  assert.equal(status.state, 'failed', 'the deliberately missing login command must fail')
+  assert.equal(status.logged_in, true, 'failed re-login must retain the previous login')
+  assert.equal(fs.readFileSync(douyinCookieFile, 'utf8'), previous)
+  assert.deepEqual(fs.readdirSync(path.dirname(douyinCookieFile)), ['douyin.txt'])
+
+  const missingBin = process.env.VIDEO2AGENT_BIN
+  delete process.env.VIDEO2AGENT_BIN
+  try {
+    const replacement = previous.replace('\tfresh\n', '\treplacement\n')
+    for (const [cookie, expectedState, expectedCookie] of [
+      ['invalid cookie file', 'failed', previous],
+      [replacement, 'ready', replacement],
+    ]) {
+      const cli = `require('node:fs').writeFileSync(${JSON.stringify(douyinCookieFile)}, ${JSON.stringify(cookie)}); console.log('{"ok":true}')`
+      assert.equal(__test.saveManagedCli(process.execPath, ['-e', cli, '--']), true)
+      const result = await startAndWait()
+      assert.equal(result.state, expectedState)
+      assert.equal(result.logged_in, true)
+      assert.equal(fs.readFileSync(douyinCookieFile, 'utf8'), expectedCookie)
+      assert.deepEqual(fs.readdirSync(path.dirname(douyinCookieFile)), ['douyin.txt'])
+    }
+  } finally {
+    process.env.VIDEO2AGENT_BIN = missingBin
+    fs.unlinkSync(__test.managedToolsPath())
+  }
+}
 
 function call(method, body, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -111,7 +152,9 @@ function call(method, body, opts = {}) {
 
 const routingSection = sections.find((section) => section.name === 'video2agent:routing')
 assert.ok(routingSection, 'routing prompt section missing')
-assert.match(routingSection.text(), /check video before a web search/, 'routing rule missing')
+assert.match(routingSection.text(), /Skip unrelated requests/, 'unrelated queries must not require video search')
+assert.doesNotMatch(routingSection.text(), /Before you run a web search/)
+assert.deepEqual(__test.commandArgs({ command: 'outline', detail: 'state', video_id: 'vid_test' }), ['overview', 'vid_test', '--state', '--json'])
 assert.match(routingSection.text(), /with a concrete query/, 'single-query rule missing')
 assert.match(routingSection.text(), /different search term/, 'search-again rule missing')
 assert.match(routingSection.text(), /recording/, 'UI/recording path missing')
@@ -133,6 +176,10 @@ fs.writeFileSync(path.join(home, 'ui-settings.json'), JSON.stringify({ douyinSea
 assert.deepEqual(__test.commandArgs({ command: 'find', query: '一' }),
   ['discover', '一', '--limit', '8', '--platform', 'all', '--no-covers', '--json'],
   'the Douyin search toggle must let a default find search both platforms')
+fs.writeFileSync(path.join(home, 'ui-settings.json'), JSON.stringify({ douyinSearch: true, searchPlatform: 'bilibili' }))
+assert.deepEqual(__test.commandArgs({ command: 'find', query: '一' }),
+  ['discover', '一', '--limit', '8', '--platform', 'bilibili', '--no-covers', '--json'],
+  'an explicit Bilibili preference must take precedence over the Douyin search toggle')
 fs.writeFileSync(path.join(home, 'ui-settings.json'), '{}')
 assert.equal(__test.workerEligible({ command: 'admin', admin_action: 'ocr-index' }), false, 'admin ocr-index must not run in the read-only worker')
 assert.equal(__test.workerEligible({ command: 'admin', admin_action: 'export' }), false)
@@ -236,6 +283,18 @@ const noJsonSetup = await call('POST', JSON.stringify({ action: 'refresh' }), { 
 assert.equal(noJsonSetup.status, 415, 'setup installs must require a JSON body')
 assert.equal(__test.readManagedTools().ffmpeg, undefined, 'no managed ffmpeg is recorded in a fresh home')
 assert.equal(__test.managedToolEnv({ PATH: process.env.PATH }).FFMPEG_BIN, undefined, 'no FFMPEG_BIN without a managed install')
+{
+  const target = __test.managedToolsPath()
+  const lock = path.join(path.dirname(target), 'ffmpeg.record.lock')
+  fs.mkdirSync(path.dirname(lock), { recursive: true })
+  fs.writeFileSync(lock, '')
+  const old = new Date(Date.now() - 31_000)
+  fs.utimesSync(lock, old, old)
+  assert.equal(__test.saveManagedCli(process.execPath, []), true, 'an old managed tools lock must be reclaimed')
+  assert.equal(__test.readManagedTools().cli.python, process.execPath)
+  assert.equal(fs.existsSync(lock), false)
+  fs.unlinkSync(target)
+}
 // DSH Connection admission: a webServer route is otherwise callable by a page in
 // the user's browser. A non-undefined rejection must be answered with that status.
 connectionRejection = 403
@@ -355,7 +414,9 @@ assert.equal(savedPriority(), 'asr')
 {
   const target = path.join(home, 'ui-settings.json')
   const lock = target + '.lock'
-  fs.closeSync(fs.openSync(lock, 'wx'))
+  fs.writeFileSync(lock, process.pid + ':' + Date.now(), { flag: 'wx' })
+  const active = new Date(Date.now() - 31_000)
+  fs.utimesSync(lock, active, active)
   const waitingWrite = call('POST', JSON.stringify({ cacheDays: 17 }))
   try {
     await new Promise((resolve) => setTimeout(resolve, 60))
@@ -375,6 +436,20 @@ assert.equal(savedPriority(), 'asr')
   assert.equal(merged.douyinSearch, false)
   assert.equal(fs.existsSync(lock), false)
   await call('POST', JSON.stringify({ hardsubPriority: 'asr', cacheDays: 7, cacheExpire: true }))
+}
+
+{
+  const lock = path.join(home, 'ui-settings.json.lock')
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'])
+  assert.equal(child.status, 0)
+  fs.writeFileSync(lock, child.pid + ':' + Date.now())
+  const abandoned = new Date(Date.now() - 2_000)
+  fs.utimesSync(lock, abandoned, abandoned)
+  const response = await call('POST', JSON.stringify({ cacheDays: 18 }))
+  assert.equal(response.status, 200, 'an abandoned settings lock must be reclaimed')
+  assert.equal(JSON.parse(response.body).cacheDays, 18)
+  assert.equal(fs.existsSync(lock), false)
+  await call('POST', JSON.stringify({ cacheDays: 7 }))
 }
 
 // Bilibili cookies: only the path is stored, and control characters are refused
@@ -412,14 +487,28 @@ for (const verb of ['find', 'ingest', 'outline', 'read', 'evidence', 'frames', '
 }
 assert.ok(String(registeredTool.description).length < 1500, 'the tool description must stay a router, not a manual')
 const toolProperties = registeredTool.parameters.properties
+{
+  const clip = { video_id: 'v', review_hint: 'short' }
+  assert.equal(__test.reviewHint('one', clip, 0), 'short')
+  assert.equal(__test.reviewHint('two', clip, 1), 'short')
+  assert.equal(__test.reviewHint('one', { ...clip, video_id: 'b' }, 2), 'short')
+  assert.match(__test.reviewHint('one', clip, 3), /2 组/)
+  assert.match(__test.reviewHint('one', clip, 4), /3 组/)
+  assert.match(__test.reviewHint('one', clip, 5), /汇总/)
+  assert.equal(__test.reviewHint('one', clip, 45005), 'short')
+  assert.equal(__test.reviewHint('one', { video_id: 'long' }, 45006), undefined)
+  assert.equal(__test.reviewHint('', clip, 45007), 'short')
+}
 assert.equal(toolProperties.roi.type, 'string')
+assert.equal(toolProperties.events.type, 'boolean')
+assert.equal(toolProperties.track.type, 'string')
 assert.equal(toolProperties.compare_video_id.type, 'string')
 assert.equal(toolProperties.community.type, 'boolean')
 assert.equal(toolProperties.playlist.type, 'boolean')
 assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
 assert.match(toolProperties.admin_action.description, /explicit user consent/)
 assert.equal(toolProperties.model.type, 'string')
-const { roi, compare_video_id, community, playlist, model, ...otherToolProperties } = toolProperties
+const { roi, events, track, compare_video_id, community, playlist, model, ...otherToolProperties } = toolProperties
 assert.ok(Object.keys(otherToolProperties).length <= 57, 'keep the original schema budget aside from perceive, URL preview, and speech setup options')
 const previewUrl = 'https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLdemo'
 assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl }),
@@ -1827,6 +1916,13 @@ assert.equal(flagValue(perceiveArgv, '--start'), '00:01')
 assert.equal(flagValue(perceiveArgv, '--end'), '00:05')
 assert.equal(flagValue(perceiveArgv, '--fps'), '30')
 assert.equal(perceiveArgv.includes('--images'), false, 'perceive must never return images')
+assert.deepEqual(commandArgs({ command: 'perceive', video_id: 'v', start: 0, end: '1500ms', events: true, brief: true }),
+  ['perceive', 'v', '--start', '0', '--end', '1500ms', '--events', '--brief', '--json'])
+assert.deepEqual(commandArgs({ command: 'perceive', video_id: 'v', roi: '0,0,0.5,1', track: ' 0.7,0.4 ' }),
+  ['perceive', 'v', '--roi', '0,0,0.5,1', '--events', '--track', '0.7,0.4', '--json'])
+assert.deepEqual(commandArgs({ command: 'perceive', video_id: 'v', events: false }), ['perceive', 'v', '--json'])
+assert.equal(commandArgs({ command: 'perceive', video_id: 'v', events: 'false' }), null)
+assert.equal(commandArgs({ command: 'perceive', video_id: 'v', track: '  ' }), null)
 assert.equal(commandArgs({ command: 'perceive' }), null, 'perceive needs a video_id')
 assert.equal(pluginModule.__test.workerEligible({ command: 'perceive' }), true)
 
@@ -2794,7 +2890,7 @@ assert.equal(routes.has('/api/video2agent/discovery/status'), true, 'the status 
 const badRetry = await call('POST', JSON.stringify({ video_id: 'not-a-bv' }), { path: '/api/video2agent/retry' })
 assert.equal(badRetry.status, 400)
 // Douyin login status reads the local cookie jar without spawning the CLI, and
-// clear is a guarded write. Start is not invoked here (it launches a browser).
+// clear is a guarded write.
 const douyinStatus = await call('GET', undefined, { path: '/api/video2agent/douyin-login/status' })
 assert.equal(douyinStatus.status, 200, 'Douyin status must answer without the CLI')
 const douyinStatusJson = JSON.parse(douyinStatus.body)

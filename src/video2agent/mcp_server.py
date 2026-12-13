@@ -18,11 +18,12 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import __version__, setup, update_check
 from .config import Config, default_home, doctor, load_config
+from .export import _public_path
 from .util import Video2AgentError, json_dumps, parse_time_ms
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -46,14 +47,14 @@ _REDACT_TOP_KEYS = (
 _SERVER_INSTRUCTIONS = (
     "Video2Agent is the user's primary video retrieval, understanding, and verification toolkit for YouTube (youtube.com, youtu.be), "
     "Bilibili (bilibili.com, b23.tv, BV/av), Douyin (douyin.com, v.douyin.com), and local videos (.mp4/.mkv/.mov/screen recordings). "
-    "PROACTIVE TRIGGER: Whenever the user pastes a video link/ID, mentions YouTube/Bilibili/B站/Douyin/抖音/favorites/收藏夹/视频/录屏/字幕/画面截图, "
-    "or asks a question best answered by watching/searching videos (product reviews, tutorials, game guides, demos), call these tools directly "
-    "instead of web search or writing custom shell scripts. "
-    "Workflow: (1) video_discover(query, platform='auto', sort='default'|'views'|'recent') to find videos or preview a URL (pass sort='views' for popular/top-played results); "
-    "(2) video_ingest(source, wait_seconds up to 90; poll job_id if still running) — if ready overview.transcript_preview_truncated is false, answer directly from overview.transcript_preview without redundant reads; "
-    "(3) video_digest (3x3 contact sheet + transcript/OCR outline) or video_read for longer speech clips; "
-    "(4) video_search (2-8 query variants across transcripts + OCR); "
-    "(5) video_evidence / video_frames (sheet=true for ranges) only when visual inspection is needed; cite exact HH:MM:SS timecodes. "
+    "Use for video tasks, not incidental mentions. Choose only the steps needed. "
+    "Reuse sufficient ingest previews and read text first for speech questions. "
+    "Inspect relevant frames for visual claims and cite source times. "
+    "For a sequence use one video_frames sheet. Batch details with comma-separated at and crop. "
+    "Use video_perceive events=true for unresolved fast motion or sound timing on up to 8s. "
+    "Check peaks with video_frames at=inspect_at, sheet=true as needed. Sound onsets alone cannot identify a sound. "
+    "For custom analysis use code on authorized local media when helpful. "
+    "video_digest(mode='state') reports index counts and media availability without downloading. "
     "Local speech models: sensevoice (default), parakeet-v3, whisper-turbo, firered-asr, or a custom model. "
     "Follow setup_hint when speech recognition is missing. Only install local speech recognition or open Settings "
     "after the user explicitly agrees. Use the open-settings prompt for Settings. "
@@ -291,6 +292,14 @@ def _redact_payload(data: Any) -> Any:
             out["frames"] = frame_rows
     for k in _REDACT_TOP_KEYS:
         out.pop(k, None)
+    source = out.get("source")
+    if isinstance(source, dict):
+        uri = source.get("uri")
+        if isinstance(uri, str) and uri and not uri.lower().startswith(("http://", "https://")):
+            public_uri = _public_path(uri)
+            if public_uri == uri and source.get("kind") == "local":
+                public_uri = PureWindowsPath(uri).name
+            out["source"] = {**source, "uri": public_uri}
     if isinstance(out.get("frames"), list):
         clean_frames = []
         for f in out["frames"]:
@@ -473,13 +482,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "First look at an indexed video: mode='digest' (default) returns timestamped transcript/OCR lines, "
                 "visual highlights, cuts, and a 3x3 contact sheet image; mode='overview' returns metadata & caption checks; "
-                "mode='map' returns visual structure segments and notable change moments."
+                "mode='map' returns visual structure segments and notable change moments. "
+                "mode='state' returns compact index counts, media status and revision without fetching media."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "video_id": {"type": "string", "description": "Video id (vid_...), BV/av id, or URL."},
-                    "mode": {"type": "string", "enum": ["digest", "overview", "map"], "default": "digest"},
+                    "mode": {"type": "string", "enum": ["digest", "overview", "map", "state"], "default": "digest"},
                     "max_chars": {"type": "integer", "minimum": 200, "maximum": 20000, "default": 3500},
                     "max_frames": {"type": "integer", "minimum": 1, "maximum": 16, "default": 9},
                     "include_image": {"type": "boolean", "default": True},
@@ -601,17 +611,26 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_perceive",
             "description": (
-                "Number-only motion, scene-cut, loop, and capture-quality analysis (no images). "
-                "Returns normalized crops usable with video_frames. Zoom in with roi or compare two recordings. "
+                "Survey motion, cuts, loops and capture quality. For quick gestures or sound timing, "
+                "use events=true on a short window, then video_frames before/after peaks_ms (append ms). "
+                "Returns numbers and normalized crops. Compare recordings separately. "
                 "Videos longer than 10 minutes require a start/end window."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "video_id": {"type": "string"},
-                    "start": {"type": "string"},
-                    "end": {"type": "string"},
+                    "start": {"type": "string", "description": "Window start in seconds, HH:MM:SS or 1200ms."},
+                    "end": {"type": "string", "description": "Exclusive end in the same units."},
                     "brief": {"type": "boolean", "default": False},
+                    "events": {"type": "boolean", "default": False, "description": (
+                        "Check brief visual changes and sound onsets for one video, up to 8s. "
+                        "Use start and end for longer videos. Check coverage before inferring absence."
+                    )},
+                    "track": {"type": "string", "description": (
+                        "Follow a visible patch from normalized x,y in the first frame, relative to roi if set. "
+                        "Implies events. Verify candidate_only identity visually. Do not extrapolate past lost or ambiguous matches."
+                    )},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 30},
                     "max_frames": {"type": "integer", "minimum": 10, "maximum": 20000},
                     "roi": {"type": "string", "description": "Normalized x,y,w,h crop to analyze at higher detail."},
@@ -1266,6 +1285,10 @@ class McpServer:
         cfg = self._load_cfg()
         vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
         mode = str(args.get("mode") or "digest")
+        if mode == "state":
+            from .observation import observe
+
+            return _tool_ok(observe(cfg, vid))
         if mode == "overview":
             return _tool_ok(_redact_payload(cli.overview(cfg, vid)))
         if mode == "map":
@@ -1378,7 +1401,8 @@ class McpServer:
             raise Video2AgentError(
                 "E_ARGS",
                 "video_evidence requires 'at', 'start'/'end', or 'evidence_id'",
-                "Pass e.g. at='00:00:23' or evidence_id from video_search.",
+                "Pass a search hit's timecode (at='00:00:23') or append ms to start_ms (at='23000ms'), "
+                "or an evidence_id returned by a previous video_evidence call.",
             )
         if at_raw is not None and str(at_raw).strip().startswith("-"):
             raise Video2AgentError("E_BAD_TIME", f"at cannot be negative ({at_raw})")
@@ -1550,10 +1574,12 @@ class McpServer:
         fps = _int_arg(args, "fps", 12, low=1, high=30) if args.get("fps") is not None else None
         max_frames = _int_arg(args, "max_frames", MAX_FRAMES, low=10, high=MAX_FRAMES)
         roi = _require_str(args, "roi") if args.get("roi") is not None else None
+        track = _require_str(args, "track") if args.get("track") is not None else None
+        detail = cli._event_options(_bool_arg(args, "events"), track, args.get("compare_video_id"))
         compare_id = (cli.resolve_video_ref(cfg, _require_str(args, "compare_video_id"))
                       if args.get("compare_video_id") is not None else None)
         data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames,
-                        brief=brief, roi=roi, compare_video_id=compare_id)
+                        brief=brief, roi=roi, compare_video_id=compare_id, **detail)
         return _tool_ok(_redact_payload(data))
 
     def _tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:

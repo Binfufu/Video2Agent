@@ -14,8 +14,7 @@ Restart or reload the session. The catalog should show video2agent.
 Ensure video2agent is on PATH:
 
 ~~~bash
-# PyPI pending: install from the repository or a wheel from Releases
-pip install "git+https://github.com/Harm0ny-AI/Video2Agent.git"
+pip install video2agent
 video2agent doctor
 ~~~
 

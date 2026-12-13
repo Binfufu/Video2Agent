@@ -202,6 +202,44 @@ def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
     return out
 
 
+def extract_display_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
+                          *, width: int | None = 1280, fmt: str = "jpg", home: Path | None = None,
+                          check_cancel: Callable[[], None] | None = None) -> Path:
+    """Sample the picture displayed at an integer millisecond, not the next frame.
+
+    For seekable videos with continuous presentation timestamps starting at
+    media time zero. Use a separate output path from next-frame caches.
+    """
+    source, out = Path(video_path), Path(out_path)
+    if not source.is_file():
+        raise Video2AgentError("E_NOT_FOUND", f"Video not found: {source}", "Check the path.")
+    if not isinstance(at_ms, int) or at_ms < 0 or source.resolve() == out.resolve():
+        raise Video2AgentError("E_FRAME", "Expected a nonnegative millisecond and a separate output file.")
+    ensure_dir(out.parent)
+    # Keep the preceding keyframe even for a long VFR hold. Keep the original
+    # timeline across seeks. A frame first appears at ceil(PTS * 1000) ms.
+    seek_ms = max(0, at_ms - 2000)
+    filters = [f"settb=AVTB,setpts=PTS-{at_ms * 1000},fps=fps=1000:start_time=0:round=up"]
+    if width and width > 0:
+        filters.append(f"scale=w='min(iw,{int(width)})':h=-2")
+    cmd = [
+        _ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error",
+        "-copyts", "-start_at_zero", "-ss", f"{seek_ms / 1000:.3f}", "-noaccurate_seek",
+        "-i", str(source), "-map", "0:V:0", "-vf", ",".join(filters),
+        "-frames:v", "1", "-fps_mode", "passthrough", "-an",
+    ]
+    if fmt.lower() in ("jpg", "jpeg"):
+        cmd += ["-q:v", "2"]
+    # FFmpeg may exit successfully without an image at EOF.
+    with tempfile.TemporaryDirectory(dir=out.parent) as folder:
+        stage = Path(folder) / ("frame" + out.suffix)
+        res = run([*cmd, str(stage)], timeout=120, check_cancel=check_cancel)
+        if not res.ok or not stage.is_file() or not stage.stat().st_size:
+            raise Video2AgentError("E_FRAME", f"No display frame at {at_ms} ms.", "Check the video and duration.")
+        os.replace(stage, out)
+    return out
+
+
 def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: str | Path,
                          *, width: int | None = 1280, fmt: str = "jpg",
                          prefix: str = "batch", home: Path | None = None,
@@ -221,14 +259,22 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
         old.unlink(missing_ok=True)
     files = [out_root / f"{prefix}_{times[0]}_{i:04d}.{fmt}" for i in range(1, len(times) + 1)]
     base = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error"]
-    modes = (True, False) if 0 <= times[0] and times[-1] - times[0] <= 2500 else (False,)
+    # A before/after sheet often has several tight clusters far apart. Share
+    # within each cluster, without decoding the gaps or shifting later seeks.
+    anchors: list[int] = []
+    groups: list[int] = []
+    for t in times:
+        if not anchors or times[0] < 0 or t - anchors[-1] > 2500:
+            anchors.append(t)
+        groups.append(len(anchors) - 1)
+    modes = (True, False) if len(anchors) < len(times) else (False,)
     for shared in modes:
-        seeks = [max(0, t - 2000) for t in (times[:1] if shared else times)]
+        seeks = [max(0, t - 2000) for t in (anchors if shared else times)]
         cmd = base.copy()
         for seek in seeks:
             cmd += ["-ss", f"{seek / 1000:.3f}", "-threads", "1", "-i", str(video_path)]
         for index, (t, out_path) in enumerate(zip(times, files)):
-            input_index = 0 if shared else index
+            input_index = groups[index] if shared else index
             cmd += ["-ss", f"{(t - seeks[input_index]) / 1000:.3f}"]
             if width and width > 0:
                 cmd += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]

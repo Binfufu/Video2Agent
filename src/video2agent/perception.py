@@ -20,8 +20,10 @@ from typing import Any, Iterator
 import numpy as np
 
 from .db import Database, media_state
+from .event_review import check_window, inspect_at, peaks, review, seed_point
 from .ffmpeg_tools import require_tool as require_media_tool
 from .ffmpeg_tools import resolve_tool
+from .timing import MAX_MS
 from .util import Video2AgentError, no_window_kwargs, not_ready_error
 
 DECODE_W, DECODE_H = 160, 90
@@ -289,12 +291,19 @@ def _shot_rows(bounds: list[int], score: np.ndarray, start_ms: int, fps: int) ->
         i0 = int(round((a - start_ms) * fps / 1000.0))
         i1 = max(i0 + 1, int(round((b - start_ms) * fps / 1000.0)))
         seg = score[max(0, i0):min(len(score), i1)] if i1 > i0 else np.array([0.0], dtype=np.float32)
+        # A static shot can still have tiny codec-dependent residuals. Only
+        # assign a peak when the maximum (not the mean) survives rounding.
+        peak_ms = int(a)
+        if len(seg):
+            peak = int(seg.argmax())
+            if round(float(seg[peak]), 2) > 0:
+                peak_ms = int(start_ms + (max(0, i0) + peak) * 1000 / fps)
         shots.append({
             "id": f"s{idx}",
             "start_ms": int(a),
             "end_ms": int(b),
             "motion": round(float(seg.mean()), 2) if len(seg) else 0.0,
-            "peak_ms": int(start_ms + (max(0, i0) + int(seg.argmax())) * 1000 / fps) if len(seg) else int(a),
+            "peak_ms": peak_ms,
             "_baseline": float(np.median(seg)) if len(seg) else 0.0,
         })
     return shots
@@ -560,6 +569,19 @@ def _require_window(duration_ms: int, explicit: bool) -> None:
     )
 
 
+def _video_window(duration: int, start_ms: int | None, end_ms: int | None) -> tuple[int, int]:
+    _require_window(duration, explicit=start_ms is not None or end_ms is not None)
+    start = max(0, int(start_ms or 0))
+    end = int(end_ms) if end_ms is not None else max(0, duration)
+    if start >= end or (duration > 0 and start >= duration):
+        raise Video2AgentError(
+            "E_OUT_OF_RANGE",
+            f"窗口为空：start={start}ms end={end}ms（媒体 {duration}ms）。",
+            "把 --start 调到媒体时长之前，并保证 start < end。",
+        )
+    return start, end
+
+
 def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
                     fps: int | None = None,
                     max_frames: int = MAX_FRAMES,
@@ -699,9 +721,11 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
     cut_times = [int(c["t_ms"]) for c in cuts]
     loop = _loop(thumbs, fps, shots, int(start_ms), score=score_arr)
     window_end = int(start_ms + frames * 1000 / fps)
+    sample_times = [round(start_ms + 1000 * i / fps) for i in range(frames)]
     payload: dict[str, Any] = {
         "ok": True,
         "vpm": 1,
+        "peaks_ms": peaks(sample_times, [d * 255 for d in raw]),
         "video_id": None,
         "duration_ms": window_end - int(start_ms),
         "window": {"start_ms": int(start_ms), "end_ms": window_end},
@@ -728,6 +752,8 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
                                         raw_arr, g_arr)},
         "warnings": warnings,
     }
+    if payload["peaks_ms"]:
+        payload["inspect_at"] = inspect_at(sample_times, payload["peaks_ms"])
     if requested_roi is not None:
         payload["roi"] = [round(value, 4) for value in requested_roi]
     if _include_comparison_metrics:
@@ -756,17 +782,23 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
 def perceive(cfg: Any, video_id: str, *, start_ms: int | None = None,
              end_ms: int | None = None, fps: int | None = None,
              max_frames: int = MAX_FRAMES, brief: bool = False, roi: str | None = None,
-             compare_video_id: str | None = None) -> dict[str, Any]:
+             compare_video_id: str | None = None, events: bool = False,
+             track: str | None = None) -> dict[str, Any]:
     if compare_video_id is not None:
+        if events or track is not None:
+            raise Video2AgentError("E_ARGS", "Review events on one video at a time before comparing.")
         return compare_perceive(cfg, video_id, compare_video_id, start_ms=start_ms, end_ms=end_ms,
                                 fps=fps, max_frames=max_frames, brief=brief, roi=roi)
     return _perceive_video(cfg, video_id, start_ms=start_ms, end_ms=end_ms, fps=fps,
-                           max_frames=max_frames, brief=brief, roi=roi)
+                           max_frames=max_frames, brief=brief, roi=roi, events=events, track=track)
 
 
 def _perceive_video(cfg: Any, video_id: str, *, start_ms: int | None, end_ms: int | None,
                     fps: int | None, max_frames: int, brief: bool, roi: str | None,
-                    include_comparison_metrics: bool = False) -> dict[str, Any]:
+                    include_comparison_metrics: bool = False, events: bool = False,
+                    track: str | None = None) -> dict[str, Any]:
+    center = seed_point(track)
+    events = events or center is not None
     if roi is not None:
         _parse_roi(roi)  # Validate before retrieving any deferred media.
     with Database(cfg.db_path) as db:
@@ -777,25 +809,53 @@ def _perceive_video(cfg: Any, video_id: str, *, start_ms: int | None, end_ms: in
     status = str(video.get("status") or "")
     if status != "ready":
         raise not_ready_error(video_id, status, action="分析")
+    duration = int(video.get("duration_ms") or 0)
+    if events:
+        check_window(start_ms or 0, end_ms if end_ms is not None else duration)
     if media_state(video) == "deferred":
         from .pipeline import ensure_media_ready
 
+        if duration > 0:
+            _video_window(duration, start_ms, end_ms)
         video = ensure_media_ready(cfg, video_id)
-    duration = int(video.get("duration_ms") or 0)
-    _require_window(duration, explicit=start_ms is not None or end_ms is not None)
-    start = max(0, int(start_ms or 0))
-    end = int(end_ms) if end_ms is not None else max(0, duration)
-    if start >= end:
-        raise Video2AgentError(
-            "E_OUT_OF_RANGE",
-            f"窗口为空：start={start}ms end={end}ms（媒体 {duration}ms）。",
-            "把 --start 调到媒体时长之前，并保证 start < end。",
-        )
+        duration = int(video.get("duration_ms") or 0)
+    start, end = _video_window(duration, start_ms, end_ms)
     source = str(video.get("source_path") or "")
+    auto = (not brief and not include_comparison_metrics and start_ms is not None
+            and end_ms is not None and end - start <= MAX_MS)
+
+    def inspect_window() -> dict[str, Any]:
+        from .pipeline import _require_media
+
+        _require_media(video)
+        if not source or not Path(source).is_file():
+            raise Video2AgentError("E_MEDIA_MISSING", "The original video is unavailable.")
+        crop_filter = None
+        region = None
+        if roi is not None:
+            # Input rotation is applied by the decoder. Use its displayed dimensions.
+            crop_filter, region, _ = _roi_filter(_parse_roi(roi), 0, 0)
+        detail = review(_require_tool("ffmpeg", cfg.home), source, start, end, crop=crop_filter,
+                        center=center, max_frames=max_frames, brief=brief or not events)
+        if region is not None:
+            detail["roi"] = list(region)
+        _require_media(video)
+        return detail
+
+    if events:
+        return {"ok": True, "video_id": video_id, "duration_ms": end - start,
+                "window": {"start_ms": start, "end_ms": end}, "events": inspect_window()}
     payload = _perceive_media(source, start_ms=start, end_ms=end, fps=fps,
                               max_frames=max_frames, brief=brief, home=cfg.home, roi=roi,
                               _include_comparison_metrics=include_comparison_metrics)
     payload["video_id"] = video_id
+    if auto:
+        try:
+            payload["events"] = inspect_window()
+        except Video2AgentError as exc:
+            if exc.code != "E_DECODE":
+                raise
+            payload["warnings"].append({"code": "EVENTS_UNAVAILABLE", "message": exc.message})
     payload["media"]["w"] = int(video.get("width") or payload["media"]["w"])
     payload["media"]["h"] = int(video.get("height") or payload["media"]["h"])
     payload["media"]["fps_nominal"] = float(video.get("fps") or payload["media"]["fps_nominal"])

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createCampaignManager } from '../packages/dsh-video2agent/campaign.js'
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-campaign-'))
+const tempRoot = fileURLToPath(new URL('../.promo/tmp/', import.meta.url))
+fs.mkdirSync(tempRoot, { recursive: true })
+const home = fs.mkdtempSync(path.join(tempRoot, 'vp-campaign-'))
 const started = []
 const jobStates = new Map()
 let seq = 0
@@ -139,6 +141,7 @@ for (const item of campaigns.get(missingCampaign.id).items) {
 for (let i = 0; i < 250; i++) await campaigns.tick(missingCampaign.id)
 const missingSnap = campaigns.snapshot(campaigns.get(missingCampaign.id))
 assert.equal(missingSnap.items[0].state, 'failed', 'a missing sidecar must eventually fail')
+assert.equal(missingSnap.items[0].error_message, '后台任务状态已丢失，请重试')
 assert.equal(campaigns.get(missingCampaign.id).items[0].error_code, 'E_WORKER_LOST')
 assert.equal(missingSnap.status, 'complete')
 
@@ -212,4 +215,25 @@ assert.equal(campaigns.get(missingCampaign.id).items[0].revived, true)
   await campaigns.tick(campaign.id)
   assert.deepEqual(started.at(-1), [candidates[2].video_id])
 }
-console.log('campaign ok: waves, mixed queued and ready jobs, missing and late sidecars, aborted campaigns, invalid timestamps')
+{
+  const videoId = 'dQw4w9WgXcQ'
+  const youtube = await campaigns.start([{ platform: 'youtube', video_id: videoId }], 'session-youtube', 1)
+  assert.equal(campaigns.snapshot(youtube).items[0].source, 'https://www.youtube.com/watch?v=' + videoId)
+  const target = path.join(home, 'campaigns', youtube.id + '.json')
+  const temporaryPaths = []
+  const renameSync = fs.renameSync
+  fs.renameSync = (from, to) => {
+    if (to === target) temporaryPaths.push(from)
+    return renameSync(from, to)
+  }
+  try {
+    jobStates.set(youtube.items[0].job_id, 'ready')
+    await campaigns.tick(youtube.id)
+    campaigns.abort(youtube.id)
+    assert.equal(temporaryPaths.length, 2)
+    assert.notEqual(temporaryPaths[0], temporaryPaths[1], 'tick and abort must use distinct temporary paths')
+  } finally {
+    fs.renameSync = renameSync
+  }
+}
+console.log('campaign ok: waves, missing job status, aborted campaigns, YouTube sources, unique temporary paths')

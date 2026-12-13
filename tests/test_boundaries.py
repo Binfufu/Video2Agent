@@ -194,7 +194,9 @@ class BoundaryTests(unittest.TestCase):
         with self.assertRaises(Video2AgentError) as caught:
             pipeline.frames(self.cfg, VID, at_ms=1_000, count=1)
         self.assertEqual(caught.exception.code, "E_MEDIA_MISSING")
-        self.assertIn("ingest", caught.exception.remedy)
+        self.assertIn("重新提供原视频", caught.exception.remedy)
+        self.assertIn("搜索已有字幕", caught.exception.remedy)
+        self.assertNotIn(self.tmp.name, str(caught.exception.as_dict()))
 
     def test_an_unread_moment_is_ocred_on_demand_and_remembered(self):
         # Lazy ingest means nothing was OCR'd up front. Asking for a moment must read

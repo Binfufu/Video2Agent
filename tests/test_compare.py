@@ -56,6 +56,23 @@ class CompareTests(unittest.TestCase):
             for hit in video["aspects"][0]["hits"]:
                 self.assertTrue(set(hit) <= allowed, set(hit) - allowed)
 
+    def test_compare_preserves_the_hit_slot_for_transcript_and_ocr(self):
+        aspect = "orthogonal compression protocol"
+        for video_id in ("vid_a", "vid_b"):
+            self.db.upsert_video({**self.db.get_video(video_id), "title": aspect})
+        self.db.insert_segments("vid_a", [{"start_ms": 3000, "end_ms": 4000,
+                                           "text": "use compression", "source": "caption", "tokens": "use compression"}])
+        self.db.insert_ocr_tracks("vid_b", [{"start_ms": 5000, "end_ms": 6000,
+                                              "text": "enable compression", "confidence": 1.0,
+                                              "tokens": "enable compression"}])
+
+        data = compare_videos(self.cfg, ["vid_a", "vid_b"], aspects=[aspect], per_video=1)
+        for video, source in zip(data["videos"], ("caption", "ocr_track"), strict=True):
+            with self.subTest(video_id=video["video_id"]):
+                result = video["aspects"][0]
+                self.assertEqual(result["coverage"], "hit")
+                self.assertEqual([hit["source"] for hit in result["hits"]], [source])
+
 
 if __name__ == "__main__":
     unittest.main()

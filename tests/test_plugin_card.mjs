@@ -242,9 +242,11 @@ const structuredFailure = captured.component({
 })
 if (structuredFailure.type.name !== 'ErrorCard') throw new Error('structured CLI failure should render ErrorCard')
 const structuredText = deep(structuredFailure.type(structuredFailure.props))
-if (!structuredText.includes('E_SPAWN')) throw new Error('structured error code missing')
+if (!structuredText.includes('启动失败')) throw new Error('structured error label missing')
+if (structuredText.includes('E_SPAWN')) throw new Error('internal error code leaked into the card')
 if (!structuredText.includes('video2agent not found')) throw new Error('structured error message missing')
 if (!structuredText.includes('Install video2agent')) throw new Error('structured error remedy missing')
+if (deep(rawFailure.type(rawFailure.props)).includes('E_RESULT')) throw new Error('unmapped error code leaked into the card')
 
 const evidence = captured.component({
   block: {

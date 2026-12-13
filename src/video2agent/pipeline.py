@@ -2671,32 +2671,54 @@ def _rerank(base: float, text: str, *, query: str, units: list[str]) -> float:
     return round(min(0.99, 0.35 * base + 0.25 * cov + 0.40 * count_norm), 4)
 
 
-def _timestamp_result(db: Database, vid: str, at_ms: int, query: str) -> list[dict[str, Any]]:
+def _search_transcripts(db: Database, vid: str, start_ms: int | None, end_ms: int | None,
+                        limit: int, modalities: set[str] | None, sources: list[str] | None,
+                        *, latest: bool = False) -> list[dict[str, Any]]:
+    """Bound the fallback scan only after selecting eligible transcript rows."""
+    if modalities is not None and "transcript" not in modalities:
+        return []
+    sql = "SELECT video_id, start_ms, end_ms, text, source, confidence FROM segments WHERE video_id=?"
+    params: list[Any] = [vid]
+    if sources:
+        sql += " AND source IN (%s)" % ",".join("?" * len(sources))
+        params.extend(sources)
+    if start_ms is not None:
+        sql += " AND end_ms>=?"
+        params.append(start_ms)
+    if end_ms is not None:
+        sql += " AND start_ms<=?"
+        params.append(end_ms)
+    sql += " ORDER BY start_ms DESC LIMIT ?" if latest else " ORDER BY start_ms LIMIT ?"
+    return db.all(sql, [*params, limit])
+
+
+def _timestamp_result(db: Database, vid: str, at_ms: int, query: str,
+                      modalities: set[str] | None, transcript_sources: list[str] | None) -> list[dict[str, Any]]:
     """Resolve "00:00:12 说了什么" to the segment/OCR at that exact time."""
     video = db.get_video(vid) or {}
     duration = int(video.get("duration_ms") or 0)
     if duration and at_ms > duration:
         return []
-    seg = db.get_segment_at(vid, at_ms)
-    if seg:
-        row = _exact_result(db, seg, query, "segment")
+    segments = _search_transcripts(db, vid, at_ms, at_ms, 1, modalities, transcript_sources, latest=True)
+    if segments:
+        row = _exact_result(db, segments[0], query, "segment")
         row.update({
             "score": 0.99,
             "why": f"按查询里的时间戳 {format_timecode(at_ms)} 定位到该段转写",
         })
         return [row]
-    ocr = [t for t in db.get_ocr_tracks(vid, max(0, at_ms - 800), at_ms + 800, limit=5)
-           if t["start_ms"] <= at_ms + 800 and t["end_ms"] >= at_ms - 800]
+    ocr = (db.get_ocr_tracks(vid, max(0, at_ms - 800), at_ms + 800, limit=5)
+           if modalities is None or "ocr" in modalities else [])
     if ocr:
         best = min(ocr, key=lambda t: abs(int(t["start_ms"]) - at_ms))
         row = _exact_result(db, best, query, "ocr")
         row.update({
             "score": 0.95,
-            "why": f"该时间点没有转写；按时间戳 {format_timecode(at_ms)} 返回画面文字",
+            "why": f"按时间戳 {format_timecode(at_ms)} 返回画面文字（±0.8s）",
         })
         return [row]
-    near = [s for s in db.get_segments(vid, max(0, at_ms - 5000), at_ms + 5000, limit=20)
-            if s["start_ms"] <= at_ms + 5000 and s["end_ms"] >= at_ms - 5000]
+    near = _search_transcripts(db, vid, max(0, at_ms - 5000), at_ms + 5000, 20,
+                               modalities, transcript_sources)
     if near:
         best = min(near, key=lambda s: abs(int(s["start_ms"]) - at_ms))
         row = _exact_result(db, best, query, "segment")
@@ -2728,7 +2750,8 @@ def _literal_all(text: str, terms: list[str]) -> bool:
 
 
 def _literal_hits(db: Database, video_ids: list[str], query: str, limit: int,
-                  *, start_ms: int | None = None, end_ms: int | None = None) -> list[dict[str, Any]]:
+                  *, start_ms: int | None = None, end_ms: int | None = None,
+                  modalities: set[str] | None = None, transcript_sources: list[str] | None = None) -> list[dict[str, Any]]:
     """Last-resort literal match for queries FTS cannot tokenise.
 
     Covers single CJK characters ("秩", "表") and space-separated shorthand
@@ -2741,27 +2764,22 @@ def _literal_hits(db: Database, video_ids: list[str], query: str, limit: int,
     score = 0.55 if len(terms) >= 2 else 0.45
     out: list[dict[str, Any]] = []
     for vid in video_ids:
-        for seg in db.get_segments(vid, limit=3000):
-            if start_ms is not None and int(seg.get("end_ms") or 0) < int(start_ms):
-                continue
-            if end_ms is not None and int(seg.get("start_ms") or 0) > int(end_ms):
-                continue
+        for seg in _search_transcripts(db, vid, start_ms, end_ms, 3000, modalities, transcript_sources):
             if _literal_all(seg.get("text") or "", terms):
                 row = _exact_result(db, seg, query, "segment")
                 row.update({"score": score, "why": "逐词回退匹配：按字面包含（FTS 没有对应词元）"})
                 out.append(row)
-        for tr in db.get_ocr_tracks(vid, limit=1500):
-            if start_ms is not None and int(tr.get("end_ms") or 0) < int(start_ms):
-                continue
-            if end_ms is not None and int(tr.get("start_ms") or 0) > int(end_ms):
-                continue
+        if modalities is not None and "ocr" not in modalities:
+            continue
+        for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=1500):
             if _literal_all(tr.get("text") or "", terms):
                 row = _exact_result(db, tr, query, "ocr")
                 row.update({"score": score, "why": "逐词回退匹配：按字面包含（FTS 没有对应词元）"})
                 out.append(row)
     # Titles are the last resort, and only when the text did not match at all: adding
     # them unconditionally let 5 title hits (score .95) crowd out the real line.
-    if not out:
+    out = _filter_modalities(out, modalities, transcript_sources)
+    if not out and (modalities is None or "video" in modalities):
         for vid in video_ids[:2]:
             video = db.get_video(vid) or {}
             title = str(video.get("title") or "")
@@ -2780,6 +2798,7 @@ _MODALITY_ALIASES = {
     "segment": "transcript", "caption": "transcript",
     "asr": "transcript", "transcript": "transcript",
 }
+_TRANSCRIPT_SOURCE_ALIASES = {"caption": ("caption",), "asr": ("asr", "cloud_asr")}
 
 
 def _result_modalities(row: dict[str, Any]) -> set[str]:
@@ -2792,12 +2811,13 @@ def _result_modalities(row: dict[str, Any]) -> set[str]:
     return tags
 
 
-def _filter_modalities(results: list[dict[str, Any]], modalities: list[str] | None) -> list[dict[str, Any]]:
+def _filter_modalities(results: list[dict[str, Any]], modalities: set[str] | None,
+                       transcript_sources: list[str] | None) -> list[dict[str, Any]]:
     """Apply `--modalities` to *every* result path, not just the FTS query."""
     if modalities is None:
         return results
-    allowed = {_MODALITY_ALIASES.get(str(m), str(m)) for m in modalities}
-    return [r for r in results if _result_modalities(r) & allowed]
+    return [r for r in results if (tags := _result_modalities(r) & modalities)
+            and (not transcript_sources or tags - {"transcript"} or r.get("source") in transcript_sources)]
 
 
 def _should_literal_fallback(query: str) -> bool:
@@ -2922,6 +2942,10 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
     # expanded string must not be tokenised as one CJK run (see _coverage_units).
     warnings: list[dict[str, Any]] = []
     empty_payload = {"ok": True, "query": query, "results": [], "empty": True, "next": {"cursor": None}}
+    branches = {_MODALITY_ALIASES.get(m, m) for m in modalities} if modalities is not None else None
+    transcript_sources = None
+    if modalities is not None and not {"segment", "transcript"}.intersection(modalities):
+        transcript_sources = sorted({source for alias in modalities for source in _TRANSCRIPT_SOURCE_ALIASES.get(alias, ())})
     caption_pending = False
     with Database(cfg.db_path) as db:
         if not video_id and not collection and db.video_count() == 0:
@@ -2944,11 +2968,12 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
         if video_id:
             db.conn.execute("BEGIN")
             target = db.get_video(video_id)
-            caption_pending = (not visual_types and (modalities is None or "transcript" in modalities)
+            caption_pending = (not visual_types and (branches is None or "transcript" in branches)
+                               and (not transcript_sources or "caption" in transcript_sources)
                                and bool(db.active_caption_job(target)))
             target = require_ready(target, video_id, allow_transcript=caption_pending)
             if caption_pending:
-                modalities = ["transcript"]
+                branches = {"transcript"}
                 warnings.extend([*(target.get("warnings") or []), CAPTION_READY_WARNING])
             if _stored_caption_mismatch(db, target):
                 source = target.get("source_uri") or video_id
@@ -2986,9 +3011,10 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
         if not match and at_ms is None:
             if cap_notice:
                 warnings.append(cap_notice)
-            literal = _filter_modalities(_literal_hits(
+            literal = _literal_hits(
                 db, targets, raw_content, max(limit, 1), start_ms=start_ms, end_ms=end_ms,
-            ), modalities)
+                modalities=branches, transcript_sources=transcript_sources,
+            )
             if start_ms is not None:
                 literal = [r for r in literal if r["end_ms"] >= start_ms]
             if end_ms is not None:
@@ -3016,7 +3042,7 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
         if at_ms is not None:
             anchored: list[dict[str, Any]] = []
             for vid in targets:
-                anchored.extend(_timestamp_result(db, vid, at_ms, query))
+                anchored.extend(_timestamp_result(db, vid, at_ms, query, branches, transcript_sources))
             if anchored:
                 results.extend(anchored)
             else:
@@ -3040,13 +3066,15 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                     return False
                 return bool(pattern.search(hay)) if pattern else needle in hay
             for vid in targets:
-                for seg in db.get_segments(vid, limit=3000):
+                for seg in _search_transcripts(db, vid, start_ms, end_ms, 3000, branches, transcript_sources):
                     if _hit(seg.get("text") or ""):
                         results.append(_exact_result(db, seg, query, "segment"))
-                for tr in db.get_ocr_tracks(vid, limit=1500):
+                if branches is not None and "ocr" not in branches:
+                    continue
+                for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=1500):
                     if _hit(tr.get("text") or ""):
                         results.append(_exact_result(db, tr, query, "ocr"))
-        if wanted and targets:
+        if wanted and targets and (branches is None or "visual" in branches):
             checked_individually = True
             for vid in targets:
                 for v in db.get_visual_segments(vid, types=wanted, min_score=0.35, limit=10):
@@ -3056,23 +3084,23 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
             pool = 200
             # Filter for readiness and time in SQL, before the ranking limit.
             for vid in (video_ids or [None]):
-                if modalities is None or "transcript" in modalities:
+                if branches is None or "transcript" in branches:
                     for r in db.search_segments(match, vid, limit=pool, ready_only=not caption_pending,
-                                                start_ms=start_ms, end_ms=end_ms):
+                                                start_ms=start_ms, end_ms=end_ms, sources=transcript_sources):
                         results.append(_segment_result(db, r, content_query, "transcript", visual_types, wanted, units, aliases))
-                if modalities is None or "ocr" in modalities:
+                if branches is None or "ocr" in branches:
                     for r in db.search_ocr(match, vid, limit=pool, ready_only=True,
                                            start_ms=start_ms, end_ms=end_ms):
                         results.append(_ocr_result(db, r, content_query, visual_types, wanted, units, aliases))
-        if match and targets and (modalities is None or "video" in modalities):
+        if match and targets and (branches is None or "video" in branches):
             meta_cap = min(10, max(1, limit // 3))
             for row in db.search_videos(match, limit=meta_cap * 4,
                                         video_ids=video_ids or None, ready_only=True):
                 if len([r for r in results if r.get("source") == "video_meta"]) >= meta_cap:
                     break
                 results.append(_video_result(db, row, content_query, units, aliases))
-        results = [r for r in results if r]
-        if not results and targets:
+        results = _filter_modalities([r for r in results if r], branches, transcript_sources)
+        if not results and targets and not time_only and (branches is None or branches & {"transcript", "ocr"}):
             checked_individually = True
             # Typo/ASR-noise fallback: character similarity over a bounded range. A
             # zero-hit query otherwise scans the whole library (measured 220ms against
@@ -3088,18 +3116,21 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                     break
                 if len(results) >= budget:
                     break
-                for seg in db.get_segments(vid, limit=800):
+                for seg in _search_transcripts(db, vid, start_ms, end_ms, 800, branches, transcript_sources):
                     score = _fuzzy_score(content_query, seg.get("text") or "")
                     if score >= 0.42:
                         results.append(_fuzzy_segment_result(db, seg, content_query, score, "transcript"))
                         if len(results) >= budget:
                             break
-                for tr in db.get_ocr_tracks(vid, limit=400):
+                if len(results) >= budget or (branches is not None and "ocr" not in branches):
+                    continue
+                for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=400):
                     score = _fuzzy_score(content_query, tr.get("text") or "")
                     if score >= 0.42:
                         results.append(_fuzzy_ocr_result(db, tr, content_query, score))
                         if len(results) >= budget:
                             break
+            results = _filter_modalities(results, branches, transcript_sources)
             if results:
                 warnings.append({"code": "FUZZY_FALLBACK", "message": "No exact FTS hit; used character-similarity fallback."})
         # A query whose units appear nowhere is not a weak match, it is a miss:
@@ -3129,12 +3160,12 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
             checked_individually = True
             # Single CJK char ("秩"/"表") or short shorthand ("Q K V"): the
             # index has no 1-char token, so fall back to a literal all-terms match.
-            literal = _literal_hits(db, targets, raw_content, limit, start_ms=start_ms, end_ms=end_ms)
+            literal = _literal_hits(db, targets, raw_content, limit, start_ms=start_ms, end_ms=end_ms,
+                                    modalities=branches, transcript_sources=transcript_sources)
             if literal:
                 results = literal
                 warnings.append({"code": "LITERAL_FALLBACK",
                                  "message": "FTS 没有命中；使用逐词字面回退（全部词面命中）。"})
-        results = _filter_modalities(results, modalities)
         if truncated:
             warnings.append({"code": "SEARCH_TIME_BUDGET",
                              "message": "零命中回退只扫描了一部分视频（0.4s 预算）；缩小 --video/--collection 可完整扫描。"})
@@ -4939,13 +4970,13 @@ def _require_media(video: dict[str, Any]) -> None:
         if video.get("media_released_at"):
             raise Video2AgentError(
                 "E_MEDIA_MISSING",
-                f"原片已按缓存策略清理：{source}",
+                "原片已按缓存策略清理。",
                 "仍可搜索转写和画面文字。需要看画面时，请重新提交原视频链接。版本一致时可继续用已有结果。",
             )
         raise Video2AgentError(
             "E_MEDIA_MISSING",
-            f"源文件不在了：{source}",
-            "重新 ingest 这个视频（--force）；只剩库文件时无法再取帧。",
+            "找不到原视频文件。",
+            "仍可搜索已有字幕和画面文字。需要看画面时，请重新提供原视频。",
         )
     try:
         stat = path.stat()
@@ -5205,9 +5236,15 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             if tt not in planned:
                 planned.append(tt)
         if len(planned) > 1:
+            # A sheet returns 320px tiles. Keep 2x oversampling without
+            # encoding a full-size intermediate JPEG for every tile. Crops
+            # and change ranking still use their normal resolution.
+            batch_width = width
+            if (sheet or windows is not None) and mode == "uniform" and width and width > 0:
+                batch_width = min(width, 2 * max(SHEET_TILE))
             batch = extract_frames_batch(
                 video["source_path"], planned, out_dir,
-                width=0 if crop else width, fmt=fmt,
+                width=0 if crop else batch_width, fmt=fmt,
                 prefix=f"evidence_batch_{int(time.time() * 1000)}", home=cfg.home)
         for i, t in enumerate(times):
             # A window or `--count 8` can walk past the last addressable frame.
@@ -5310,6 +5347,15 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 severity="info",
             ))
     result = {"ok": True, "video_id": video_id, "images": images, "warnings": warnings}
+    if 0 < media_end <= 60_000 and images:
+        # Short clips can trigger dozens of equivalent single-frame requests.
+        # This is guidance only. Keep all original evidence and allow a closer
+        # look when the question actually requires finer precision.
+        result["review_hint"] = (
+            "短片核对建议：先用已有画面按时间顺序回答。通常 1 张总览加 1–2 轮细查就够了。"
+            "若仍有疑点，把不同时间一次传入 at（逗号隔开，最多 8 张独立原图，可裁切）。"
+            "不要逐张重复取图。按提问精度给出时间范围，看不清的细节标明不确定。"
+        )
     if dense_meta:
         result.update({"window": dense_meta, "mode": dense_meta.get("mode"),
                        "frame_count": len(images)})

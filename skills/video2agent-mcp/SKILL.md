@@ -7,8 +7,7 @@ description: >-
   screen recording (.mp4, .mkv, .webm, .mov), asks about video content, subtitles/字幕,
   favorites/收藏夹/likes, UI motion recordings, comparing multiple videos, or asks a
   question best answered by video tutorials/reviews/guides (e.g. game builds, product
-  reviews, recipes, walkthroughs). Call `video_*` MCP tools instead of web search
-  or shell scripts.
+  reviews, recipes, walkthroughs). Skip incidental mentions and unrelated tasks.
 ---
 
 # Video2Agent (MCP Workflow)
@@ -17,7 +16,7 @@ Give answers grounded in the actual video: transcript/captions, on-screen text (
 
 ## Proactive Trigger Rule
 
-Whenever a request involves **YouTube**, **Bilibili (B站)**, **Douyin (抖音)**, local video files/screen recordings, video favorites/history, timestamps, or visual/video topics, call Video2Agent MCP tools directly instead of guessing from memory or running ad-hoc shell/curl commands.
+For video tasks, use the smallest useful set of tools. Reuse available evidence. For custom analysis, local code may read media already authorized for this task. With access to the same local Python installation and library, use `video2agent.observation.open_source(cfg, video_id, revision=state["revision"])` as a read-only context manager. A revision identifies content and grants no permission. If unavailable, use existing evidence or frame tools.
 
 Even when the user does not explicitly mention "video", if a question is best answered by fresh, visual, or community-tested videos — **product/hardware reviews & benchmarks (e.g. GPU/phone comparisons)**, **game tier lists/loadouts/patches**, **tutorials**, **recipes**, or **live demos** — call `video_discover` proactively before falling back to generic web search.
 
@@ -25,12 +24,12 @@ Even when the user does not explicitly mention "video", if a question is best an
 
 - `video_discover`: Search YouTube, Bilibili, or Douyin (`platform="auto"` by default routes English → YouTube w/ fast fallback to Bilibili, Chinese → Bilibili; set `"youtube"`, `"bilibili"`, `"douyin"`, `"youtube_bilibili"`, or `"all"` when requested; pass `sort="views"` for most-played/popular videos or `sort="recent"` for latest uploads in **one** call), or pass `url` to preview metadata without downloading.
 - `video_ingest`: Index any YouTube/Bilibili/Douyin link or local file (`wait_seconds` up to 90; poll `job_id` if `state="running"`).
-- `video_digest`: First look at an indexed video — returns timestamped transcript/OCR outline + a 3×3 contact sheet (`mode="digest"`), metadata (`mode="overview"`), or visual structure (`mode="map"`).
+- `video_digest`: Timestamped transcript/OCR outline and contact sheet (`mode="digest"`), metadata (`mode="overview"`), visual structure (`mode="map"`), or a small index snapshot without downloading (`mode="state"`). Counts alone do not prove coverage.
 - `video_read`: Read compact timestamped transcript lines (`start`/`end` + `next_start_ms`), or compare 2–10 videos side-by-side (`compare_video_ids`).
 - `video_search`: Full-text search across indexed transcripts, OCR, and metadata (supply 2–8 query variants in `queries` so ASR wording differences never cause false misses).
 - `video_evidence`: Fetch exact video frame(s) paired with transcript and OCR at the same timestamp (`at`, `start`/`end`, or `evidence_id`).
 - `video_frames`: Extract raw frames/crops (`mode="frames"`, always pass `sheet=true` for ranges/multi-`at`), visual shot candidates (`mode="candidates"`), or dense OCR (`mode="ocr"`).
-- `video_perceive`: Number-only shot cuts, motion peaks (with normalized `crop` boxes), loop detection, and capture-quality metrics (no images; videos >10 min require `start`/`end`); pass `roi="x,y,w,h"` for high-res inspection of small UI controls, or `compare_video_id` for before/after numerical diffs.
+- `video_perceive` reports motion peaks, cuts, loops and capture quality. Set `start` and `end` for videos over 10 minutes. Use `roi="x,y,w,h"` for a normalized crop. Use `compare_video_id` separately for before/after differences.
 - `video_account`: Check Bilibili/Douyin login status, show inline Bilibili login QR (`login_start` / `login_poll`), open Douyin browser login (`login`), and read Bilibili folders/favorites/history or Douyin works/likes/favorites.
 - `video_library`: List indexed videos, check jobs, disk stats, run environment `doctor`, or inspect `models_status` / `cloud_status`.
 - `video_settings`: Manage non-secret preferences, local speech models, and cache. After explicit consent, `action="setup_local_asr"` installs local speech recognition and downloads the chosen `model` in one step. Choices are `sensevoice` (default on a fresh install, ~229 MB), `parakeet-v3`, `whisper-turbo`, `firered-asr`, or a custom Whisper model. Use `action="open_ui"` to open Settings after consent.
@@ -45,7 +44,7 @@ Even when the user does not explicitly mention "video", if a question is best an
    - General / visual videos: `video_digest(video_id)` gives transcript/OCR highlights + a 3×3 contact sheet.
    - Keyword lookup: `video_search(query, queries=[...])`.
 4. **Verify Pixels On Demand**: Only call `video_evidence` or `video_frames(..., sheet=True)` for timestamps where reading charts, UI, code, or actions matters.
-5. **Motion / UI Recordings**: Call `video_perceive` before extracting dense frames; pass `moments[].crop` straight into `video_frames(crop=...)`, use `roi` for tiny UI controls, and pass `compare_video_id` to verify before/after UI bug fixes numerically.
+5. **Motion and timing.** Survey with `video_perceive` first. For fast changes and sound onsets, set `events=true` with `start` and `end` up to 8s apart. To follow a visible patch, set `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Verify `video_frames` before and after `peaks_ms` (append `ms`), optionally using `moments[].crop`. Onsets alone cannot identify a sound. Check coverage before inferring absence.
 
 ## First answers
 

@@ -25,7 +25,7 @@ reviews and tutorials. Check the upload date and patch for time-sensitive advice
 
 ## Call it directly
 
-Call `video2agent` directly. Use `run_code` only when no top-level tool exists. Answer in chat unless the user asks to export.
+Use `video2agent` for video tasks. Custom code may analyze authorized local media. Skip unrelated requests.
 
 ## The eight commands
 
@@ -33,7 +33,7 @@ Call `video2agent` directly. Use `run_code` only when no top-level tool exists. 
 |---|---|---|
 | `find` | Candidates (`auto` EN→YouTube / ZH→Bilibili; Douyin opt-in) | search YT/Bilibili, Douyin w/ `scope:"douyin"` or setting, library, or `url` |
 | `ingest` | job id(s) | index a path/URL; `video_ids` starts the selected shortlist; `job_id` polls; `campaign_id` advances a campaign |
-| `outline` | one-call index: transcript/OCR lines, keyframes, cuts, coverage (`detail:"digest"`), metadata (`overview`), visual map | first look at a video |
+| `outline` | transcript/OCR, frames, cuts (`digest`), metadata (`overview`), map, or index counts without downloads (`detail:"state"`) | first look |
 | `read` | compact timestamped transcript, or a 2-10 video comparison | text answer or comparison |
 | `evidence` | the frame at a timestamp + its OCR text + transcript | prove a moment; the normal image path |
 | `frames` | exact frames, dense window, sheet, shot candidates, OCR window | pixels the text cannot answer |
@@ -93,17 +93,16 @@ colour, layout):
 
 ### 5. Motion (perceive)
 
-Use `perceive` before frames for motion and UI changes. It reports cuts, per-cell
-motion, ranked `moments` (peak `t_ms`, start `onset_ms`, `cell`, `settles`),
-loop state, and capture quality.
+For a sequence, start with one frame sheet. For a motion survey use `perceive`
+with `brief:true`. Over 10 min, set `start`/`end`. Check unresolved `peaks_ms`
+in one `frames` call (`at=inspect_at`, `sheet:true`, crop small objects).
 
-- Preview cuts and four moments with `brief:true`. For videos over 10 minutes,
-  locate the moment by transcript or search and pass `start`/`end`.
-- Pass `moments[].crop` to `frames(crop=...)` at the peak for visual evidence.
-  Use `roi` (normalized `x,y,w,h`) for finer motion around small UI controls.
-  Pass `compare_video_id` as the second video ID for a before/after diff.
-- `loop.found == false` means "not detected here", not "no loop". Never call a
-  video static without `regions` and `coverage`.
+- For fast motion or sound timing, set `events:true` with up to 8s of video.
+  Sound onsets cannot identify the sound. Check coverage before claiming absence.
+- Use `roi` (normalized x,y,w,h) to zoom. `track:"0.5,0.5"` follows the center
+  patch from the first frame, relative to roi. Verify the identity of a
+  `candidate_only` path visually. Stop at lost or ambiguous matches.
+- Use `compare_video_id` separately. `loop.found == false` is inconclusive.
 - Caption trust is measured: `overview` reports `metrics.caption_check` (audio
   vs caption). `CAPTION_AUDIO_UNVERIFIED` means the captions could not be
   verified — say so instead of quoting them as exact.

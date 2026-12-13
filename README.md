@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero-brand.png" alt="Video2Agent — Local-first video search and frame-verified understanding for AI agents across YouTube, Bilibili, Douyin, and local videos" width="100%">
+  <img src="docs/assets/video2agent-hero.svg" alt="Video2Agent — four video stills slide into a green book beside a mountain lake at sunrise" width="100%">
 </p>
 
 <p align="center">
@@ -18,11 +18,26 @@
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab">
 </p>
 
-<h1 align="center">Give any AI agent video eyes — without burning tokens.</h1>
+<h1 align="center">Give any AI agent video eyes.<br>Can Flash match GPT‑6.3 Astra?</h1>
 
-<p align="center">
-  <b>Local-first video search and frame-verified understanding</b> for <b>YouTube</b>, <b>Bilibili</b>, <b>Douyin</b>, and <b>local videos or screen recordings</b>. Run as a standard <b>MCP server</b> for Claude Code, Cursor, Codex, VS Code, Windsurf, Cline, Cherry Studio, Antigravity, and any MCP client — or as a <b>native DSH plugin</b> and <b>CLI</b>. Inspect long talks, turn saved favorites into a searchable library, compare 1–10 videos side-by-side, and verify every visual claim with exact source frames (<b>~99% fewer tokens</b>, no GPU or Docker).
-</p>
+Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compare tutorials, follow a lecture or trace a change in a screen recording. Connect through MCP or the native DSH plugin.
+
+**DeepSeek V4.1 Flash with Video2Agent matched GPT‑6.3 Astra on two video understanding tasks.** Both traced a dog’s route through a tunnel and timed an eagle folding its wings. Across all three silent clips in our [internal comparison](docs/video-comparison-070.md), Flash scored **11/12** and Astra **12/12**. Flash missed the direction of a tiny spray of water.
+
+**Which end of the tunnel does the dog come out of? Which way does it jump next?**
+
+| 3.8 s · Runs left | 5.2 s · Exits on the right | 6.2 s · Jumps to the right |
+| :---: | :---: | :---: |
+| ![Dog running left behind the yellow tunnel](docs/assets/agility-3800.jpg) | ![Dog emerging from the right end of the tunnel](docs/assets/agility-5200.jpg) | ![Dog clearing the bar from left to right](docs/assets/agility-6200.jpg) |
+
+<sub>Frames returned by Video2Agent. Times are relative to the clip, transcoded from [the original](https://commons.wikimedia.org/wiki/File:Dog-agility-06-05-28-luz-stp.ogv) starting at 16.5 s. Eric Larson / Agility Vision · [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/)</sub>
+
+> **Try it with an indexed recording**
+> “What happened right after I clicked Save? Give me the timestamp and show me the frame.”
+
+In 0.7.0, ask which subtitles and frames are already indexed and whether the video is available locally. This check does not download or decode video. An index count alone cannot tell you whether a particular moment is covered.
+
+**Too fast to see what happened first?** Try “Between 8 and 11 seconds, did the button change color before the chime? Show the frames on either side.” Your agent can locate motion peaks, then inspect original frame times and sudden sounds in windows of up to eight seconds. It can also follow a small, distinctive patch. Occlusion or similar targets can interrupt tracking. Timing alone cannot identify a sound.
 
 <p align="center">
   <a href="#quick-start">Quick Start (MCP)</a> ·
@@ -32,12 +47,6 @@
   <a href="#native-dsh-plugin--cli">DSH Plugin &amp; CLI</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#docs">Docs</a>
-</p>
-
-<p align="center">
-  <img src="docs/assets/mcp-showcase.en.png" alt="Video2Agent workflow: Watch 1 hour, read 1 frame — instant captions, text search, and on-demand source frame verification with ~99% fewer tokens" width="900">
-  <br>
-  <sub><b>Text first, pixels on request</b> — captions load immediately; video downloads and exact source frames are fetched only when your agent needs visual proof.</sub>
 </p>
 
 ---
@@ -131,6 +140,12 @@ In a connected MCP client, you can also run the `open-settings` prompt or ask **
 
 <h2 id="why-video2agent">Why Video2Agent</h2>
 
+<p align="center">
+  <img src="docs/assets/mcp-showcase.en.png" alt="Video2Agent workflow: Watch 1 hour, read 1 frame — instant captions, text search, and on-demand source frame verification with ~99% fewer tokens" width="900">
+  <br>
+  <sub><b>Text first, pixels on request</b> — captions load immediately; video downloads and exact source frames are fetched only when your agent needs visual proof.</sub>
+</p>
+
 Existing video tools usually fail in one of two ways: **caption-only summarizers** cannot read slides, charts, or UI state, while **frame-streaming tools** burn tens of thousands of tokens per question or silently return empty outputs on long videos.
 
 | Capability | Caption-only summarizers | Frame-streaming tools | **Video2Agent** |
@@ -183,6 +198,12 @@ Every citation binds to the exact frame returned (`HH:MM:SS`). Unread on-screen 
 In addition to standard MCP clients, Video2Agent ships as a **first-class native plugin for DeepSeek Harness (DSH)** (`dsh-video2agent`, available on the [DSH Plugin Marketplace](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)) and as a standalone **CLI**, sharing the exact same `~/.video2agent` local library and credentials.
 
 - **Native DSH enhancements:** automatic link preview (cover, title, duration) right above the composer, live per-session processing status strip, 1–10 video batch queue management, `/video` command, and one-click environment/account settings cards.
+
+<p align="center">
+  <img src="docs/preview-shot.png" alt="DSH chat showing six source frames above a video analysis in Chinese" width="680">
+  <br>
+  <sub>A real DSH conversation in Chinese. Six frames from the video appear above the analysis.</sub>
+</p>
 
 ```bash
 # Install native DSH plugin

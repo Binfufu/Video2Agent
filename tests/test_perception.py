@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -6,7 +7,9 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
 from video2agent.cli import main as cli_main
@@ -18,6 +21,7 @@ from video2agent.perception import (
     _parse_roi,
     _perceive_media,
     _require_window,
+    _shot_rows,
     perceive,
 )
 from video2agent.util import Video2AgentError
@@ -27,6 +31,15 @@ FFPROBE = shutil.which("ffprobe")
 
 
 def _run(cmd: list[str]) -> None:
+    if os.environ.get("V2A_TEST_PYAV_FIXTURES") == "1":
+        from tests.fixture_video import encode_h264
+
+        encode_h264(cmd, _native)
+        return
+    _native(cmd)
+
+
+def _native(cmd: list[str]) -> None:
     proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         # Swallowing stderr made a CI-only ffmpeg failure indistinguishable from a
@@ -64,10 +77,11 @@ class PerceptionFixtureTests(unittest.TestCase):
               "-f", "lavfi", "-i", "color=c=0x2ea043:s=640x360:d=2:r=30",
               "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
               "-pix_fmt", "yuv420p", str(cls.dir / "flatcut.mp4")])
-        # Still frame with a static box.
+        # CONTENT_STATIC requires identical decoded pixels. Lossy inter-frame
+        # encoding can introduce small residuals even for repeated input.
         _run([ff, *common, "-f", "lavfi", "-i", "color=c=0x203040:s=640x360:d=6:r=30",
               "-vf", "drawbox=x=280:y=140:w=80:h=80:color=0xffa500:t=fill",
-              "-pix_fmt", "yuv420p", str(cls.dir / "static.mp4")])
+              "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", str(cls.dir / "static.mp4")])
         # Object motion on a still background.
         _run([ff, *common, "-f", "lavfi", "-i", "color=c=0x203040:s=640x360:d=6:r=30",
               "-f", "lavfi", "-i", "color=c=0xffa500:s=80x80:d=6:r=30",
@@ -393,6 +407,15 @@ class PerceptionFixtureTests(unittest.TestCase):
 
 
 class PerceptionBudgetTests(unittest.TestCase):
+    def test_static_peak_ignores_codec_residuals_but_keeps_brief_changes(self):
+        scores = np.zeros(100, dtype=np.float32)
+        scores[30] = 0.0037
+        scores[75] = 0.15
+        still, flash = _shot_rows([1000, 6000, 11000], scores, 1000, 10)
+        self.assertEqual(still["peak_ms"], 1000)
+        self.assertEqual(flash["motion"], 0.0)
+        self.assertEqual(flash["peak_ms"], 8500)
+
     def test_grid_crop_uses_inclusive_cells_and_clips_padding(self) -> None:
         self.assertEqual(_grid_to_crop(0, 0, 0, 0, 5, 8), "0.0000,0.0000,0.1688,0.2700")
         self.assertEqual(_grid_to_crop(1, 2, 2, 4, 5, 8, pad_cells=0), "0.2500,0.2000,0.3750,0.4000")
@@ -448,6 +471,33 @@ class PerceptionBudgetTests(unittest.TestCase):
 
 
 class PerceptionEntryTests(unittest.TestCase):
+    def test_deferred_video_validates_known_window_before_retrieving_media(self) -> None:
+        vid = "vid_deferred"
+        duration = 11 * 60_000
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(home=Path(tmp))
+            video = {"id": vid, "source_kind": "url", "source_uri": "https://example.test/video",
+                     "status": "ready", "duration_ms": duration,
+                     "meta_json": json.dumps({"media_state": "deferred"})}
+            with Database(cfg.db_path) as db:
+                db.upsert_video(video)
+            for kwargs, code in (({}, "E_WINDOW_REQUIRED"), ({"start_ms": duration}, "E_OUT_OF_RANGE"),
+                                 ({"start_ms": duration + 1, "end_ms": duration + 500}, "E_OUT_OF_RANGE")):
+                with self.subTest(kwargs=kwargs), patch("video2agent.pipeline.ensure_media_ready",
+                                                        return_value=video) as retrieve:
+                    with self.assertRaises(Video2AgentError) as ctx:
+                        perceive(cfg, vid, **kwargs)
+                    self.assertEqual(ctx.exception.code, code)
+                    retrieve.assert_not_called()
+
+            with Database(cfg.db_path) as db:
+                db.upsert_video({**video, "duration_ms": 0})
+            with patch("video2agent.pipeline.ensure_media_ready", return_value=video) as retrieve:
+                with self.assertRaises(Video2AgentError) as ctx:
+                    perceive(cfg, vid)
+                self.assertEqual(ctx.exception.code, "E_WINDOW_REQUIRED")
+                retrieve.assert_called_once_with(cfg, vid)
+
     def test_missing_video_is_an_error_not_an_empty_map(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Config(home=Path(tmp))

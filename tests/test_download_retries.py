@@ -11,6 +11,25 @@ from video2agent.util import Video2AgentError
 class DownloadRetryBounds(unittest.TestCase):
     """A stalled Bilibili CDN node must not cost ten minutes per video."""
 
+    def test_download_fallback_ignores_partial_and_resume_files(self):
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        with (
+            mock.patch.object(sources, "ffmpeg_location_for_ytdlp", return_value=None),
+            mock.patch.object(sources, "run", return_value=mock.Mock(ok=True, stdout="")),
+        ):
+            for suffix in (".part", ".ytdl"):
+                with self.subTest(suffix=suffix):
+                    vid = "vid_" + suffix[1:]
+                    out = cfg.media_dir / vid
+                    out.mkdir(parents=True)
+                    (out / f"source.mp4{suffix}").touch()
+                    with self.assertRaises(Video2AgentError) as ctx:
+                        sources.download_video("https://example.test/video", cfg, video_id=vid, metadata={})
+                    self.assertEqual(ctx.exception.code, "E_DOWNLOAD")
+                    (out / "source.webm").touch()
+                    path, _ = sources.download_video("https://example.test/video", cfg, video_id=vid, metadata={})
+                    self.assertEqual(path, out / "source.webm")
+
     def test_retries_and_socket_timeout_are_bounded(self):
         cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-dl-"))))
         captured = {}

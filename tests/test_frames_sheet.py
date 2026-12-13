@@ -37,11 +37,21 @@ class FramesSheetTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_only_sheet_intermediates_are_downscaled(self):
+        for options, expected in (({"sheet": True}, 640), ({"windows": 3}, 640),
+                                  ({"sheet": True, "crop": (0, 0, .5, .5)}, 0),
+                                  ({"sheet": True, "width": 160}, 160), ({}, 1280)):
+            with self.subTest(options=options), patch.object(pipeline, "extract_frames_batch", return_value={}) as batch, \
+                    patch.object(pipeline, "extract_frame", side_effect=fake_extract):
+                pipeline.frames(self.cfg, VID, start_ms=0, end_ms=1000, fps=4, **options)
+                self.assertEqual(batch.call_args.kwargs["width"], expected)
+
     def test_window_sheet_is_one_image_with_a_tile_per_frame(self):
         with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
             data = pipeline.frames(self.cfg, VID, start_ms=1_000, end_ms=4_000,
                                    fps=2, max_frames=6, sheet=True)
         self.assertTrue(data["ok"])
+        self.assertIn("at", data["review_hint"])
         self.assertTrue(Path(data["sheet"]).exists())
         self.assertEqual(data["images"], [data["sheet"]], "one image, not six")
         self.assertGreaterEqual(len(data["frames"]), 2)

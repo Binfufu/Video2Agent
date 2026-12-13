@@ -21,6 +21,7 @@ from video2agent.mcp_server import (
     DEFAULT_PROTOCOL_VERSION,
     McpServer,
     _maybe_attach_ocr_setup_hint,
+    _redact_payload,
     _tool_error,
 )
 from video2agent.util import Video2AgentError
@@ -63,6 +64,43 @@ def _make_sample_mp4(target: Path, *, duration_s: float = 3.0) -> bool:
 
 
 class McpProtocolUnitTests(unittest.TestCase):
+    def test_evidence_missing_location_remedy_explains_search_hit_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reply = McpServer(home=tmp).handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "video_evidence", "arguments": {"video_id": "vid_demo"}},
+            })
+        self.assertTrue(reply["result"]["isError"])
+        error = json.loads(reply["result"]["content"][0]["text"])["error"]
+        self.assertEqual(error["code"], "E_ARGS")
+        self.assertEqual(error["remedy"],
+                         "Pass a search hit's timecode (at='00:00:23') or append ms to start_ms (at='23000ms'), "
+                         "or an evidence_id returned by a previous video_evidence call.")
+        from video2agent.cli import _parse_at_list
+        self.assertEqual(_parse_at_list("23000ms"), [23000])
+
+    def test_missing_media_message_hides_source_path(self):
+        from video2agent.pipeline import _require_media
+        for released in (None, 123):
+            with self.assertRaises(Video2AgentError) as ctx:
+                _require_media({"source_path": "/private/demo/absent.mp4", "media_released_at": released})
+            self.assertEqual(ctx.exception.code, "E_MEDIA_MISSING")
+            self.assertNotIn("private", str(_tool_error(ctx.exception)))
+
+    def test_redact_local_source_uri_in_overview_and_nested_overview(self) -> None:
+        for kind, uri, expected in (
+            ("local", r"C:\Users\Private\demo.mp4", "demo.mp4"),
+            ("local", "private/videos/demo.mp4", "demo.mp4"),
+            ("url", "/private/videos/demo.mp4", "demo.mp4"),
+            ("url", "https://example.test/video/demo.mp4", "https://example.test/video/demo.mp4"),
+        ):
+            with self.subTest(uri=uri):
+                source = {"kind": kind, "uri": uri}
+                clean = _redact_payload({"source": source, "overview": {"source": source}})
+                self.assertEqual(clean["source"], {"kind": kind, "uri": expected})
+                self.assertEqual(clean["overview"]["source"], clean["source"])
+                self.assertEqual(source["uri"], uri)
+
     def test_initialize_negotiation_and_notifications(self) -> None:
         server = McpServer()
         resp = server.handle_message({

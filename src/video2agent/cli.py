@@ -507,6 +507,14 @@ def _print_evidence(data: dict[str, Any]) -> None:
         print(f"warning [{w.get('code')}] {w.get('message')}")
 
 
+def _event_options(events: bool, track: str | None, compare: str | None) -> dict[str, Any]:
+    if not events and track is None:
+        return {}
+    if compare is not None:
+        raise Video2AgentError("E_ARGS", "Review events on one video at a time before comparing.")
+    return {"events": True, "track": track}
+
+
 def _print_perceive(data: dict) -> None:
     if "comparison" in data:
         comparison = data["comparison"]
@@ -520,7 +528,12 @@ def _print_perceive(data: dict) -> None:
             metric = comparison[key]
             print(f"{label} {metric['before']} → {metric['after']}")
         return
-    print(f"{data.get('duration_ms', 0)} ms · {data.get('shot_count', 0)} shot(s)")
+    if "shot_count" in data:
+        print(f"{data.get('duration_ms', 0)} ms · {data['shot_count']} shot(s)")
+    else:
+        print(f"{data.get('duration_ms', 0)} ms")
+    if data.get("peaks_ms"):
+        print("PEAKS (ms)", ", ".join(map(str, data["peaks_ms"])))
     for s in data.get("shots") or []:
         print(f"SHOT {format_timecode(s['start_ms'])}-{format_timecode(s['end_ms'])} "
               f"motion={s['motion']} peak={format_timecode(s['peak_ms'])}")
@@ -538,6 +551,8 @@ def _print_perceive(data: dict) -> None:
     pts = (data.get("capture") or {}).get("pts")
     if pts:
         print(f"PTS median={pts['median_ms']}ms max={pts['max_ms']}ms gaps={pts['gaps']}")
+    if data.get("events") is not None:
+        print("EVENTS", json_dumps(data["events"], indent=None))
     for w in data.get("warnings") or []:
         print(f"[{w.get('code')}] {w.get('message')}")
 
@@ -628,14 +643,18 @@ def _make_parser() -> argparse.ArgumentParser:
 
     pc = cmd("perceive", "Map motion, cuts and changes in a video or compare two recordings")
     pc.add_argument("video_id")
-    pc.add_argument("--start", default=None, help="Window start (00:10:00 or milliseconds)")
+    pc.add_argument("--start", default=None, help="Window start (seconds, 00:10:00 or 1200ms)")
     pc.add_argument("--end", default=None, help="Window end (exclusive)")
     pc.add_argument("--fps", type=int, default=None, help="Decode fps 1-30 (default by duration)")
     pc.add_argument("--max-frames", type=int, default=None, help="Decode cap (default 20000)")
     pc.add_argument("--roi", metavar="x,y,w,h", help="Analyze a normalized crop at higher detail")
+    pc.add_argument("--events", action="store_true",
+                    help="Check brief visual changes and sound onsets within 8 seconds of one video")
+    pc.add_argument("--track", metavar="x,y",
+                    help="Also follow a visible patch from normalized x,y in the first frame or ROI")
     pc.add_argument("--compare", metavar="VID_B", help="Compare against this second video")
     pc.add_argument("--brief", action="store_true",
-                    help="Survey mode: cuts + top 4 moments, no per-shot rows (~300 tokens)")
+                    help="Show cuts and top 4 moments in surveys. Explicit event review stays detailed.")
 
     i = cmd("ingest", "Download/index a local video or URL")
     i.add_argument("source")
@@ -667,6 +686,7 @@ def _make_parser() -> argparse.ArgumentParser:
 
     o = cmd("overview", "Video metadata, chapters, capabilities, warnings")
     o.add_argument("video_id")
+    o.add_argument("--state", action="store_true", help="Compact index and media status as JSON, without fetching media")
 
     dg = cmd("digest", "One-call extractive video index + contact sheet")
     dg.add_argument("video_id")
@@ -1776,17 +1796,23 @@ def main(argv: list[str] | None = None) -> int:
 
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
+            detail = _event_options(args.events, args.track, args.compare)
             compare_id = resolve_video_ref(cfg, args.compare) if args.compare is not None else None
             data = perceive(cfg, args.video_id, start_ms=start_ms, end_ms=end_ms,
                             fps=args.fps,
                             max_frames=int(args.max_frames or MAX_FRAMES),
-                            brief=bool(args.brief), roi=args.roi, compare_video_id=compare_id)
+                            brief=bool(args.brief), roi=args.roi, compare_video_id=compare_id, **detail)
             if as_json:
                 _emit(data, True)
             else:
                 _print_perceive(data)
             return 0
         if args.command == "overview":
+            if args.state:
+                from .observation import observe
+
+                _emit(observe(cfg, args.video_id), True)
+                return 0
             data = overview(cfg, args.video_id)
             if as_json:
                 _emit(data, True)
@@ -1860,12 +1886,13 @@ def main(argv: list[str] | None = None) -> int:
                     )
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
+            video_id = resolve_video_ref(cfg, args.video) if args.video else None
             if args.queries:
-                data = search_queries(cfg, [args.query, *args.queries], video_id=args.video,
+                data = search_queries(cfg, [args.query, *args.queries], video_id=video_id,
                                        collection=args.collection, limit=args.limit,
                                        start_ms=start_ms, end_ms=end_ms, modalities=modalities)
             else:
-                data = search(cfg, args.query, video_id=args.video, collection=args.collection,
+                data = search(cfg, args.query, video_id=video_id, collection=args.collection,
                               limit=args.limit, start_ms=start_ms, end_ms=end_ms, modalities=modalities)
             if args.compact:
                 data = _compact_search(data)
