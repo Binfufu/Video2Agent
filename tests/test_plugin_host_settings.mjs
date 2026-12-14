@@ -226,6 +226,23 @@ assert.deepEqual(__test.commandArgs({ command: 'find', query: '一' }),
 assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: 'vid_1', at: '6.5s,167.4s', sheet: true }),
   ['frames', 'vid_1', '--at', '6.5s,167.4s', '--count', '1', '--sheet', '--json'],
   'frames must pass comma-separated at timestamps with --sheet cleanly')
+const eventArgs = { command: 'frames', video_id: 'vid_1', at: '6.5s,167.4s', around: 0.5 }
+const reviewArgs = { command: 'frames', video_id: 'vid_1', checks: [{ at: '0:10,0:20', answers: ['红', '蓝'] }] }
+assert.deepEqual(__test.commandArgs(reviewArgs), ['frames', 'vid_1', '--checks', JSON.stringify(reviewArgs.checks), '--json'])
+for (const invalid of [{ command: 'ingest' }, { at: '0' }, { around: 1 }, { start: 0 }, { view: 'ocr' },
+  { mode: 'survey' }, { checks: [] }, { checks: Array(33).fill({}) }, { checks: ['x'.repeat(17000)] }]) {
+  assert.equal(__test.commandArgs({ ...reviewArgs, ...invalid }), null)
+}
+const manyTimes = { command: 'frames', video_id: 'vid_1', at: '1,2,3,4,5,6,7,8' }
+assert.ok(__test.commandArgs(manyTimes).includes('--sheet'), 'all eight moments must reach the model')
+assert.ok(!__test.commandArgs({ ...manyTimes, sheet: false }).includes('--sheet'))
+assert.ok(!__test.commandArgs({ ...manyTimes, at: '1,2,3,4,5,6,7' }).includes('--sheet'))
+assert.ok(__test.commandArgs({ ...manyTimes, at: '8', count: 8 }).includes('--sheet'))
+assert.deepEqual(__test.commandArgs(eventArgs),
+  ['frames', 'vid_1', '--at', '6.5s,167.4s', '--count', '1', '--around', '0.5', '--json'])
+for (const invalid of [{ start: 1 }, { mode: 'survey' }, { count: 2 }, { around: 31 }, { at: '1,2,3,4,5,6' }]) {
+  assert.equal(__test.commandArgs({ ...eventArgs, ...invalid }), null)
+}
 assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: 'vid_1', start: 0, end: 30, sheet: true }),
   ['frames', 'vid_1', '--start', '0', '--end', '30', '--fps', '5', '--max', '12', '--mode', 'uniform', '--sheet', '--json'],
   'frames must keep numeric start=0 instead of dropping it as falsy')
@@ -498,6 +515,7 @@ const toolProperties = registeredTool.parameters.properties
   assert.equal(__test.reviewHint('one', clip, 45005), 'short')
   assert.equal(__test.reviewHint('one', { video_id: 'long' }, 45006), undefined)
   assert.equal(__test.reviewHint('', clip, 45007), 'short')
+  assert.equal(__test.reviewHint('one', { ...clip, mode: 'survey', review_hint: 'scan' }, 45008), 'scan')
 }
 assert.equal(toolProperties.roi.type, 'string')
 assert.equal(toolProperties.events.type, 'boolean')
@@ -508,8 +526,15 @@ assert.equal(toolProperties.playlist.type, 'boolean')
 assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
 assert.match(toolProperties.admin_action.description, /explicit user consent/)
 assert.equal(toolProperties.model.type, 'string')
-const { roi, events, track, compare_video_id, community, playlist, model, ...otherToolProperties } = toolProperties
-assert.ok(Object.keys(otherToolProperties).length <= 57, 'keep the original schema budget aside from perceive, URL preview, and speech setup options')
+const { roi, events, track, compare_video_id, community, playlist, model, around, checks, ...otherToolProperties } = toolProperties
+assert.equal(checks.maxItems, 32)
+assert.equal(checks.items.properties.answers.maxItems, 2)
+assert.ok(JSON.stringify(checks).length <= 700, 'keep review options compact')
+assert.equal(around.minimum, 0.1)
+assert.equal(around.maximum, 30)
+assert.ok(Object.keys(otherToolProperties).length <= 57, 'keep the original schema budget aside from perceive, URL preview, speech setup and event comparison')
+const timingOptions = ['wait_ms', 'language', 'at', 'sheet', 'around'].map(k => [k, toolProperties[k]])
+assert.ok(JSON.stringify(Object.fromEntries(timingOptions)).length <= 900, 'event comparison must fit the previous timing options budget')
 const previewUrl = 'https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLdemo'
 assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl }),
   ['resolve', previewUrl, '--json'])
@@ -1839,6 +1864,9 @@ const digestArgv = commandArgs({ command: 'digest', video_id: 'v' })
 assert.equal(digestArgv.includes('--max-chars'), true)
 assert.equal(digestArgv.includes('--frames'), true)
 assert.equal(digestArgv.includes('--compact'), true)
+assert.equal(flagValue(commandArgs({ command: 'read', video_id: 'v', start_ms: '3021734' }), '--start'), '3021734ms')
+assert.equal(flagValue(commandArgs({ command: 'read', video_id: 'v', start: 0, start_ms: 1234 }), '--start'), '0')
+assert.equal(commandArgs({ command: 'read', video_id: 'v', start_ms: 'x' }), null)
 assert.equal(flagValue(digestArgv, '--frames'), '9', 'digest defaults to a 9-tile 3x3 first look')
 assert.equal(flagValue(digestArgv, '--max-chars'), '3500', 'digest defaults to 3500 chars to reduce premature mid-video truncation')
 assert.equal(flagValue(commandArgs({ command: 'digest', video_id: 'v', count: 20 }), '--frames'), '16')
@@ -1850,6 +1878,11 @@ const cropArgv = commandArgs({ command: 'frames', video_id: 'v', at: '00:02', cr
 assert.equal(flagValue(cropArgv, '--crop'), '0,0,0.5,0.5')
 assert.equal(flagValue(cropArgv, '--scale'), '2')
 const denseArgv = commandArgs({ command: 'frames', video_id: 'v', start: '00:01', end: '00:03', fps: 5, max: 10, mode: 'change' })
+const surveyArgv = commandArgs({ command: 'frames', video_id: 'v', start: 0, end: 300, mode: 'survey' })
+assert.equal(flagValue(surveyArgv, '--mode'), 'survey')
+assert.equal(flagValue(surveyArgv, '--start'), '0')
+assert.equal(commandArgs({ command: 'frames', video_id: 'v', start: 1, mode: 'survey' }), null)
+assert.equal(commandArgs({ command: 'frames', video_id: 'v', start: 1, end: 2, mode: 'survey', windows: 4 }), null)
 assert.equal(flagValue(denseArgv, '--start'), '00:01')
 assert.equal(flagValue(denseArgv, '--end'), '00:03')
 assert.equal(flagValue(denseArgv, '--fps'), '5')
@@ -1863,6 +1896,16 @@ assert.equal(flagValue(commandArgs({ command: 'ingest', job_id: 'job_w', wait_ms
 assert.equal(flagValue(commandArgs({ command: 'ingest', job_id: 'job_w', wait_ms: 5000 }), '--wait-timeout'), '5')
 assert.equal(flagValue(commandArgs({ command: 'ingest', job_id: 'job_w', wait_ms: 5000, scope: 'transcript' }), '--wait-for'), 'transcript')
 assert.equal(commandArgs({ command: 'ingest', job_id: 'job_w', wait_ms: 5000 }).includes('--wait-for'), false)
+{
+  const clip = path.resolve(home, 'clip-source-only.mp4')
+  fs.writeFileSync(clip, 'fixture')
+  const visual = {command:'ingest',source:clip,scope:'visual',at:'00:05'}
+  assert.deepEqual(commandArgs(visual), ['ingest',clip,'--profile','source_only','--media','auto','--json'])
+  for (const extra of [{at:''},{source:'https://example.org/video.mp4'},{force:true},{start:'1'},{job_id:'job_old'}]) {
+    assert.equal(commandArgs({...visual,...extra}),null)
+  }
+  assert.ok(commandArgs({...visual,scope:'transcript'}).includes('--detach'))
+}
 assert.equal(commandArgs({ command: 'ingest', job_id: 'job_w' }).includes('--wait'), false)
 fs.mkdirSync(path.join(home, 'jobs'), { recursive: true })
 fs.writeFileSync(path.join(home, 'jobs', 'job_queued.json'), JSON.stringify({
@@ -2636,6 +2679,44 @@ assert.equal(failedStatus.phase, 'error', 'a failed start must leave a visible s
     assert.equal(stillPayload.still_running, true)
     assert.equal(stillPayload.job_id, 'job_wait')
     assert.equal(stillPayload.state, 'running')
+    // A single-source request with an explicit wait can return the result
+    // without a second model turn. No wait remains immediately detached.
+    fs.writeFileSync(path.join(dir, 'ingest'), `process.stdout.write(JSON.stringify({
+      ok:true,state:'queued',job_id:'job_start'
+    }))`, 'utf8')
+    const start = (extra) => registeredTool.execute(
+      { command: 'ingest', source: 'sample.mp4', ...extra },
+      { agent: { session: { id: 'sess-wait' } } },
+    )
+    assert.equal(JSON.parse((await start({})).text).state, 'queued')
+    assert.equal(JSON.parse((await start({wait_ms: 0})).text).state, 'queued')
+    const timed = JSON.parse((await start({wait_ms: 5000})).text)
+    assert.equal(timed.still_running, true)
+    assert.equal(timed.job_id, 'job_start')
+    fs.writeFileSync(path.join(dir, 'jobs'), `
+      const a = process.argv.slice(2)
+      process.stdout.write(JSON.stringify({
+        id:a[a.indexOf('--id')+1], state:'running', video_id:'vid_test',
+        transcript_ready:a.includes('--wait') && a.includes('--wait-for') && a.includes('transcript'),
+        seconds:a[a.indexOf('--wait-timeout')+1]
+      }))`, 'utf8')
+    const early = JSON.parse((await start({wait_ms: 95000, scope: 'transcript'})).text)
+    assert.equal(early.job_id, 'job_start')
+    assert.equal(early.video_id, 'vid_test')
+    assert.equal(early.transcript_ready, true)
+    assert.equal(early.seconds, '90')
+    fs.writeFileSync(path.join(dir, 'jobs'), `
+      process.stdout.write(JSON.stringify({ok:false,job:{id:'job_start',state:'failed'},
+        error:{code:'E_MEDIA',message:'Bad media'}}))
+      process.exitCode=1`, 'utf8')
+    const failedStart = await start({wait_ms: 5000})
+    assert.equal(failedStart.ok, false)
+    assert.equal(JSON.parse(failedStart.text).job.state, 'failed')
+    assert.equal(JSON.parse(failedStart.text).job_id, 'job_start')
+    fs.writeFileSync(path.join(dir, 'jobs'), 'process.exit(1)', 'utf8')
+    const fallback = JSON.parse((await start({wait_ms: 5000})).text)
+    assert.equal(fallback.job_id, 'job_start')
+    assert.equal(fallback.state, 'queued')
   } finally {
     process.chdir(before)
     process.env.VIDEO2AGENT_BIN = 'definitely-missing-video2agent-binary-xyz'

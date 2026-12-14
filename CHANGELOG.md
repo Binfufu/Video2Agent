@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1 (2026-12-15)
+
+- Ask your agent to recheck conflicting observations in a single image. It can compare up to five moments, see what happened a second before and after each, and use a short quote to locate a scene. Missing evidence and deferred checks are flagged separately.
+- Scan up to six minutes of a recording in one view. Neighboring frames are chosen together to reduce repeated views while keeping the same number of tiles. Existing verified previews can be reused.
+- Jump to known moments in a local video without waiting for transcription. Longer recordings now show more readable frame sheets, timed excerpts and a way to continue reading where a transcript page ended.
+
 ## 0.7.0 (2026-12-14)
 
 - Find fast actions in recordings by asking your agent to check motion peaks, nearby frames and sudden sounds together. MCP and DSH can now inspect up to eight seconds at a time using original frame timestamps and follow a visible point until the match becomes unreliable. No extra model is required.

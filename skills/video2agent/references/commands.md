@@ -19,6 +19,21 @@ verbs onto them, so a script can use either.
 - `at`/`start`/`end`: a bare number is **seconds**; `1234ms` or `HH:MM:SS.mmm`
   is milliseconds. A time at/past the media end is `E_OUT_OF_RANGE`.
 - `frames` dense windows are capped at 5 s; `windows:N` needs both edges.
+- For brief events at unknown times, use `frames` with `mode:"survey"`,
+  `start` and `end` only. Each interval of up to six minutes yields one
+  timestamped sheet of up to 60 frames. Follow up at the exact timestamps
+  for small text or counts. A sampled sheet can miss an event.
+- If a transcript is cut short, pass `next.start` as the next `read` start.
+- For a local video and a purely visual question at known times, call
+  `ingest` with an absolute `source`, `scope:"visual"` and `at`. This returns
+  pictures immediately. Use normal ingest for speech, sound, links or a
+  later question that needs a transcript.
+- For one video needed now, pass `source` and `wait_ms:90000` together to
+  `ingest`. Omit the wait for background work. Use `job_id` to check status
+  and `video_id` for content. Never restart a video that is still processing.
+- For follow-ups, reuse earlier evidence. Compare disputed moments together.
+  Expand the timeline for unresolved event order or occurrence counts.
+  If a closer look adds no evidence, state the uncertainty.
 - `evidence` defaults to 2 images; `images:0` is text-only.
 - `perceive`: `brief` ≈ 340 tokens; a full 2.5 min map ≈ 850; >10 min needs a
   window unless `start`/`end` is explicit.

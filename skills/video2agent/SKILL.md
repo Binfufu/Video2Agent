@@ -83,12 +83,12 @@ when the transcript or digest suffices.
 for text only, `1` for one picture). `frames` is for visual QA (counting, action,
 colour, layout):
 
-- `at` + `count`: exact frames (`count:1` only when counting, reading small UI, or
-  confirming an ambiguous tile). With `sheet:true`, a comma list (`at:"t1,t2,..."`,
-  such as `visual_highlights.inspect_at`) packs up to 16 moments into **1** sheet.
-- `start`/`end` + `sheet:true`: up to 16 tiles in **1** sheet; ranges >5s auto-cover
-  the whole span instead of clamping to 5s. Always set `sheet:true` for range scans
-  unless you intentionally want multiple image attachments.
+- `at` + `count` for exact frames. Use `count:1` for counts, small UI or unclear tiles.
+- Use `sheet:true` for up to 16 moments (comma list or `visual_highlights.inspect_at`)
+  or a full `start`/`end` range.
+- For conflicts use `checks:[{at:"02:15,03:40",answers:["A","B"]}]` alone.
+  Omit answers for a single doubt. If unlocated use a subtitle or screen text `cue`
+  instead of `at`. Reuse supported facts. Cite what the tiles show.
 - `view:"candidates"`: shot list (`include_images:true` for 1 sheet); `view:"ocr"`: OCR window.
 
 ### 5. Motion (perceive)
@@ -130,8 +130,9 @@ in one `frames` call (`at=inspect_at`, `sheet:true`, crop small objects).
   use ranges and `next_start_ms`.
 - **Visual QA.** Use `outline(detail:"digest")`, `visual_highlights.inspect_at`,
   `frames(sheet:true)`, and `count:1` zoom. Skip admin and repeated text searches
-  on videos without a transcript. Stop after 2–3 full-range sheets (≤4 images)
-  if the target is absent.
+  on videos without a transcript. Find brief scenes with frames mode:"survey"
+  (start/end only, ≤6 min). Check details at exact times. Sampling can miss events.
+  For repeats, check later scenes. Group continuous phases and verify each ending.
 
 ## References
 

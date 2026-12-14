@@ -38,10 +38,17 @@ Even when the user does not explicitly mention "video", if a question is best an
 
 1. **Discover / Preview** (optional): For keyword requests, call `video_discover(query, platform="auto")`. Pass `sort="views"` for popular videos or `sort="recent"` for newest uploads. Pass `url` for metadata, chapters, Bilibili parts/collections, or YouTube playlist entries without downloading. For a video URL, set `community=true` for pinned/top comments and Bilibili danmaku highlights, or `playlist=true` to expand the playlist attached to a YouTube watch URL. Comments and danmaku reflect audience reactions.
 2. **Ingest**: Call `video_ingest(source)`. Check whether captions are ready in `overview.capabilities.transcript`. Visual tools can fetch the original when needed. Use the returned job ID to check a pending video while reading any others that have finished.
+   - If only the picture at a known time in a local file matters, use
+     `video_ingest(source, profile="source_only")` and then `video_frames(video_id, at=...)`.
+     Ingest normally for dialogue, sound or a follow-up that needs a transcript.
 3. **Read Text First**:
    - **Short-video fast path**: If `video_ingest` already returned `overview.transcript_preview_truncated == false`, the full transcript is already in `overview.transcript_preview` — answer directly without redundant `video_digest`/`video_read` calls unless you need visual frames.
    - Other speech-focused clips (<6 min): use `video_read(video_id)` or `video_digest(video_id, include_image=false)` for a text-only digest.
    - General / visual videos: `video_digest(video_id)` gives transcript/OCR highlights + a 3×3 contact sheet.
+   - For brief events at unknown times, use `video_frames(video_id, sampling_mode="survey", start="0", end="300")` on a relevant interval of at most six minutes. Check small details on the original frames. Sampling can miss events.
+   - For questions about first, last or repeated events, compare related questions on one timeline. Reuse earlier coverage and inspect missing ranges. Distinguish a new occurrence from a replay or another phase of the same event. Verify how each scene ends before assigning the order.
+   - Reuse supported observations. For conflicts call `video_frames` with `video_id` and `checks:[{id:"sign",at:"02:15,03:40",answers:["A","B"]}]`. For a single doubt omit answers. If matching observations are uncertain set `uncertain:true`. If unlocated, replace `at` with a short subtitle or screen text `cue`. Compare both interpretations with the returned tiles. Expand only for unresolved order or counts. State remaining uncertainty.
+   - To continue a long transcript, pass `next.start` as the next `video_read` start.
    - Keyword lookup: `video_search(query, queries=[...])`.
 4. **Verify Pixels On Demand**: Only call `video_evidence` or `video_frames(..., sheet=True)` for timestamps where reading charts, UI, code, or actions matters.
 5. **Motion and timing.** Survey with `video_perceive` first. For fast changes and sound onsets, set `events=true` with `start` and `end` up to 8s apart. To follow a visible patch, set `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Verify `video_frames` before and after `peaks_ms` (append `ms`), optionally using `moments[].crop`. Onsets alone cannot identify a sound. Check coverage before inferring absence.

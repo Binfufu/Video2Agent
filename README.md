@@ -20,9 +20,22 @@
 
 <h1 align="center">Give any AI agent video eyes.<br>Can Flash match GPT‑6.3 Astra?</h1>
 
+<p align="center">
+  <a href="#lvbench"><strong>LVBench · 118-question internal test</strong></a> &nbsp; Flash Max scored <strong>57.63%</strong> with uniform sampling and <strong>77.12%</strong> with Video2Agent.
+</p>
+
 Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compare tutorials, follow a lecture or trace a change in a screen recording. Connect through MCP or the native DSH plugin.
 
-**DeepSeek V4.1 Flash with Video2Agent matched GPT‑6.3 Astra on two video understanding tasks.** Both traced a dog’s route through a tunnel and timed an eagle folding its wings. Across all three silent clips in our [internal comparison](docs/video-comparison-070.md), Flash scored **11/12** and Astra **12/12**. Flash missed the direction of a tiny spray of water.
+**Three clips. Twelve details. One miss.** On the same silent footage, DeepSeek V4.1 Flash with Video2Agent matched native GPT‑6.3 Astra on the dog’s route and the eagle’s wing movements. Only Astra placed the tiny spray of water on the correct side.
+
+| Same video, same question | Flash + Video2Agent | GPT‑6.3 Astra |
+| :--- | :---: | :---: |
+| Which way did the dog jump after the tunnel? | **4/4** | **4/4** |
+| When did the eagle fold its wings? | **4/4** | **4/4** |
+| Where did the water spray as the droplet broke free? | 3/4 | **4/4** |
+| **Total across three clips** | **11/12** | **12/12** |
+
+<sub>Each row covers four observations. [Original clips, answer key and scoring](docs/video-comparison-070.md)</sub>
 
 **Which end of the tunnel does the dog come out of? Which way does it jump next?**
 
@@ -32,10 +45,24 @@ Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compar
 
 <sub>Frames returned by Video2Agent. Times are relative to the clip, transcoded from [the original](https://commons.wikimedia.org/wiki/File:Dog-agility-06-05-28-luz-stp.ogv) starting at 16.5 s. Eric Larson / Agility Vision · [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/)</sub>
 
-> **Try it with an indexed recording**
-> “What happened right after I clicked Save? Give me the timestamp and show me the frame.”
+## LVBench
 
-In 0.7.0, ask which subtitles and frames are already indexed and whether the video is available locally. This check does not download or decode video. An index count alone cannot tell you whether a particular moment is covered.
+**23 more correct answers across eight long videos.** We gave DeepSeek V4.1 Flash Max the same 118 questions in three separate conditions. With Video2Agent, Flash Max could search transcripts and revisit specific moments. It beat uniform sampling on all eight videos.
+
+| Evidence available to Flash Max | Correct | Accuracy |
+| :--- | ---: | ---: |
+| Questions and choices only | 51/118 | 43.22% |
+| 256 evenly spaced frames per video | 68/118 | 57.63% |
+| **Video2Agent with search and replay** | **91/118** | **77.12%** |
+
+Question 3476 asked what word was printed inside a cup. With evenly spaced frames, Flash Max saw the cup at 19:40 and answered “Flower.” With Video2Agent, it went back six seconds to [19:34](https://www.youtube.com/watch?v=jp2M1hIEtsk&t=1174s) and read “FROZEN” on the rim.
+
+This internal subset tested Flash Max alone. The three approaches gave the model different amounts of evidence. [Method and per-video scores](docs/long-video-evidence.md) · [All 118 outcomes](docs/long-video-results.csv)
+
+---
+
+> **Try it on a screen recording**
+> “The status says ‘Saved’ twice. Which time did the change actually stick? Show me the frames before and after both messages.”
 
 **Too fast to see what happened first?** Try “Between 8 and 11 seconds, did the button change color before the chime? Show the frames on either side.” Your agent can locate motion peaks, then inspect original frame times and sudden sounds in windows of up to eight seconds. It can also follow a small, distinctive patch. Occlusion or similar targets can interrupt tracking. Timing alone cannot identify a sound.
 
@@ -162,10 +189,9 @@ Existing video tools usually fail in one of two ways: **caption-only summarizers
 
 <h2 id="measured-performance">Measured Performance &amp; Honesty</h2>
 
-We publish real measured numbers along with their scope and caveats — never cherry-picked full-benchmark claims.
-
 | Measurement | Result | Scope &amp; Caveats |
 | :--- | :--- | :--- |
+| **[LVBench internal subset](#lvbench)** | **+19.49 percentage points** | Across eight videos, Flash Max answered 68/118 correctly with uniform sampling and 91/118 with Video2Agent. [Per-video results and limits](docs/long-video-evidence.md) |
 | **Context token reduction** | **~99% fewer tokens** | Searching transcripts/OCR first and attaching only 1–6 requested source frames vs. feeding sampled frames of a full video directly to a vision model. |
 | **Captioned video startup** | **Seconds** | Default MCP mode reads usable captions immediately and defers video download until visual evidence is actually requested. |
 | **Long-video full indexing** | **61.2 s** for a 67-min lecture | Measured on CPU with AI captions, 1,976 transcript segments, 114 deduped frames, avg memory ~243 MB ([LONG-VIDEO-BENCH.md](docs/LONG-VIDEO-BENCH.md)). Uncaptioned long videos take longer when full speech recognition runs. |

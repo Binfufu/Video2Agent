@@ -50,7 +50,9 @@ _SERVER_INSTRUCTIONS = (
     "Use for video tasks, not incidental mentions. Choose only the steps needed. "
     "Reuse sufficient ingest previews and read text first for speech questions. "
     "Inspect relevant frames for visual claims and cite source times. "
-    "For a sequence use one video_frames sheet. Batch details with comma-separated at and crop. "
+    "For actions use video_frames with at and around=1 to compare a second before and after up to five moments on one sheet. "
+    "Batch details with comma-separated at and crop. Reuse supported evidence. For conflicting or uncertain observations "
+    "use video_frames checks once with their timestamps. Omit answers for a single doubt. Never invent a second view. "
     "Use video_perceive events=true for unresolved fast motion or sound timing on up to 8s. "
     "Check peaks with video_frames at=inspect_at, sheet=true as needed. Sound onsets alone cannot identify a sound. "
     "For custom analysis use code on authorized local media when helpful. "
@@ -465,7 +467,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "source": {"type": "string", "description": "Local file path or video URL (Bilibili, Douyin, YouTube, etc.)."},
                     "job_id": {"type": "string", "description": "Existing job_id to poll instead of starting a new ingest."},
-                    "profile": {"type": "string", "enum": ["auto", "fast", "standard", "deep", "source_only"], "default": "auto"},
+                    "profile": {"type": "string", "enum": ["auto", "fast", "standard", "deep", "source_only"], "default": "auto",
+                                "description": "For a purely visual question at known times in a local video, use source_only then video_frames. Use auto for speech or general questions."},
                     "media": {"type": "string", "enum": ["auto", "lazy", "full"], "default": "auto"},
                     "language": {"type": "string", "description": "Optional ASR language hint (e.g. zh, en)."},
                     "collection": {"type": "string", "description": "Optional collection label for grouping videos."},
@@ -506,7 +509,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_read",
             "description": (
-                "Read timestamped transcript lines for one video (with next_start_ms pagination), "
+                "Read timestamped transcript lines for one video (reuse next.start to continue), "
                 "or compare 2-10 indexed videos side-by-side when compare_video_ids is provided."
             ),
             "inputSchema": {
@@ -589,6 +592,20 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "video_id": {"type": "string"},
                     "mode": {"type": "string", "enum": ["frames", "candidates", "ocr"], "default": "frames"},
                     "at": {"type": "string", "description": "Timestamp or comma-separated timestamps."},
+                    "checks": {
+                        "type": "array", "minItems": 1, "maxItems": 32,
+                        "description": "Use alone for disputed or uncertain details. One sheet for up to five times. Supply answers only for two real observations. If unlocated use a short subtitle or screen text cue instead of at (8 distinct cues max).",
+                        "items": {"type": "object", "additionalProperties": False, "properties": {
+                            "id": {"type": "string", "pattern": r"^[\w.-]{1,32}$"},
+                            "at": {"type": "string", "maxLength": 64, "description": "One or two times, e.g. 02:15,03:40"},
+                            "cue": {"type": "string", "maxLength": 64},
+                            "answers": {"type": "array", "minItems": 2, "maxItems": 2,
+                                        "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+                            "uncertain": {"type": "boolean"},
+                        }},
+                    },
+                    "around": {"type": "number", "minimum": 0.1, "maximum": 30,
+                               "description": "For actions, compare 1-5 at times on one sheet with a frame this many seconds before and after each. Use without ranges or count."},
                     "start": {"type": "string"},
                     "end": {"type": "string"},
                     "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
@@ -596,7 +613,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "windows": {"type": "integer", "minimum": 2, "maximum": 16},
                     "crop": {"type": "string", "description": "Normalized crop x,y,w,h (0-1)."},
                     "scale": {"type": "number", "minimum": 1.0, "maximum": 3.0, "default": 1.0},
-                    "sampling_mode": {"type": "string", "enum": ["uniform", "change"], "default": "uniform"},
+                    "sampling_mode": {"type": "string", "enum": ["uniform", "change", "survey"], "default": "uniform",
+                                      "description": "Use survey with start/end alone (up to 6 min, 60 tiles) to locate brief scenes. For repeated events check uncovered ranges, group continuous phases, and verify each ending at exact times."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
                     "query": {"type": "string", "description": "Question/keywords for mode='candidates'."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
@@ -1253,7 +1271,10 @@ class McpServer:
             media = str(args.get("media") or "auto")
             if media not in ("auto", "lazy", "full"):
                 raise Video2AgentError("E_ARGS", f"Invalid media: {media}")
-            if profile != "auto":
+            # A local source_only request needs the file, not a full visual
+            # index upgrade on a previously transcribed video.
+            local_frames = profile == "source_only" and media == "auto" and Path(source).is_absolute()
+            if profile != "auto" and not local_frames:
                 media = "full"
             ns = type("IngestArgs", (), {
                 "source": source,
@@ -1451,6 +1472,12 @@ class McpServer:
         cfg = self._load_cfg()
         vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
         mode = str(args.get("mode") or "frames")
+        around = args.get("around")
+        checks = args.get("checks")
+        if "checks" in args and (mode != "frames" or not isinstance(checks, list) or args.get("at") is not None):
+            raise Video2AgentError("E_ARGS", "Use checks with frames only and put times inside each check.")
+        if around is not None and (mode != "frames" or type(around) not in (int, float)):
+            raise Video2AgentError("E_ARGS", "Use numeric around with frames only.")
 
         if mode == "candidates":
             limit = _int_arg(args, "limit", 8, low=1, high=30)
@@ -1511,29 +1538,25 @@ class McpServer:
         fps = _int_arg(args, "fps", 5, low=1, high=8)
         scale = _float_arg(args, "scale", 1.0, low=1.0, high=3.0)
         sampling_mode = str(args.get("sampling_mode") or "uniform")
-        if sampling_mode not in ("uniform", "change"):
+        if sampling_mode not in ("uniform", "change", "survey"):
             raise Video2AgentError("E_ARGS", f"Invalid sampling_mode: {sampling_mode}")
+        if sampling_mode == "survey" and args.get("at") is not None:
+            raise Video2AgentError("E_ARGS", "Use survey with start and end only. Check exact timestamps separately.")
 
         at_list_ms = None
         at_ms = None
-        if start_ms is None and end_ms is None:
-            raw_at = str(args.get("at") if args.get("at") is not None else "0")
-            if "," in raw_at:
-                pieces = [p.strip() for p in raw_at.split(",") if p.strip()]
-                if not pieces:
-                    raise Video2AgentError("E_BAD_TIME", "at cannot be empty")
-                at_list_ms = [parse_time_ms(p) for p in pieces[:(16 if sheet else 8)]]
-                at_ms = at_list_ms[0]
-            else:
-                at_ms = parse_time_ms(raw_at)
+        remaining = 0
+        if checks is None and start_ms is None and end_ms is None:
+            at_ms, at_list_ms, remaining = cli._frame_moments(args.get("at"), sheet=sheet, around=around)
 
         windowed = start_ms is not None or end_ms is not None
         max_frames = min(16 if sheet else 15, count) if windowed and count > 1 else (12 if windowed else count)
         data = cli.frames(
             cfg, vid,
             at_ms=at_ms, count=count, crop=crop, scale=scale,
-            start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames,
+            start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=12 if checks is not None else max_frames,
             mode=sampling_mode, sheet=sheet, windows=windows, at_list_ms=at_list_ms,
+            around=around, remaining_moments=remaining, checks=checks,
         )
         if not data.get("ok", True):
             err = data.get("error") or {}
@@ -1558,6 +1581,8 @@ class McpServer:
             budget = min(15, max(1, total_images))
 
         clean, blocks = _attach_images(data, budget=budget, extra_keys=("sheet",))
+        if checks is not None and total_images and not blocks:
+            return _tool_error(Video2AgentError("E_FRAME", "The review image could not be attached."))
         _maybe_attach_ocr_setup_hint(cfg, clean)
         return _tool_ok(clean, blocks)
 

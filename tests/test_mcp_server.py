@@ -282,6 +282,9 @@ class McpProtocolUnitTests(unittest.TestCase):
                     (url, "auto", "full", "full"),
                     (url, "standard", "auto", "full"),
                     (url, "deep", "lazy", "full"),
+                    (url, "source_only", None, "full"),
+                    (str(Path(tmp) / "sample.mp4"), "source_only", None, "auto"),
+                    (str(Path(tmp) / "sample.mp4"), "source_only", "full", "full"),
                     ("local.mp4", "auto", "auto", "auto"),
                 ):
                     with self.subTest(source=source, profile=profile, media=media):

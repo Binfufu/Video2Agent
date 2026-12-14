@@ -752,12 +752,15 @@ def _make_parser() -> argparse.ArgumentParser:
 
     f = cmd("frames", "Extract exact frame(s)")
     f.add_argument("video_id")
-    f.add_argument("--at", default="0", help="Moment(s): HH:MM:SS.mmm, bare seconds, or comma-separated list (with --sheet)")
+    f.add_argument("--at", default=None, help="Moment(s): HH:MM:SS.mmm, bare seconds, or comma-separated list (with --sheet)")
+    f.add_argument("--around", type=float, help="Compare up to 5 moments with a frame this many seconds before and after each (0.1-30)")
+    f.add_argument("--checks", help="JSON list of claims to review, with id, at, optional answers pair and uncertain flag")
     f.add_argument("--start", default=None, help="Start of a dense window (or full range when combined with --sheet/--windows)")
     f.add_argument("--end", default=None, help="End of a dense window (or full range when combined with --sheet/--windows)")
     f.add_argument("--fps", type=int, default=5, help="Dense window fps (1-8)")
     f.add_argument("--max", type=int, default=12, help="Dense window frame cap (1-15); --count >1 is an alias")
-    f.add_argument("--mode", choices=["uniform", "change"], default="uniform", help="Dense sampling mode")
+    f.add_argument("--mode", choices=["uniform", "change", "survey"], default="uniform",
+                   help="Use survey with start/end (up to 6 min) to locate brief scenes in one labelled sheet.")
     f.add_argument("--count", type=int, default=1, help="Frames from a timestamp; for a start/end window, values >1 become the frame cap")
     f.add_argument("--sheet", action="store_true",
                    help="Tile the returned frames into one labelled image (max 16, adaptive grid)")
@@ -1008,6 +1011,22 @@ def _worker(args: argparse.Namespace) -> int:
         except Exception:
             pass
         return _err(e, True)
+
+
+def _frame_moments(at: Any, *, sheet: bool, around: float | None) -> tuple[int, list[int] | None, int]:
+    """Keep positional limits identical across CLI, DSH and MCP."""
+    raw = str(at if at is not None else "0")
+    if around is not None and (at is None or not raw.strip()):
+        raise Video2AgentError("E_ARGS", "请指定要比较的时间点。")
+    if "," not in raw:
+        return parse_time_ms(raw), None, 0
+    pieces = [part.strip() for part in raw.split(",") if part.strip()]
+    if not pieces:
+        raise Video2AgentError("E_BAD_TIME", "时间列表为空。")
+    if around is not None and len(pieces) > 5:
+        raise Video2AgentError("E_ARGS", "一次最多比较 5 个时刻的前后变化，请分批查看。")
+    times = [parse_time_ms(p) for p in pieces[:(16 if sheet else 8)]]
+    return times[0], times, len(pieces) - len(times)
 
 
 def _parse_at_list(raw: str) -> list[int]:
@@ -1476,6 +1495,7 @@ def read_transcript(
             "segments": len(segs),
             "truncated": next_start is not None,
             "next_start_ms": next_start,
+            **({"next": {"start": f"{next_start}ms"}} if next_start is not None else {}),
             "warnings": warnings,
         }
     out = []
@@ -1495,6 +1515,7 @@ def read_transcript(
         "chars": chars,
         "truncated": next_start is not None,
         "next_start_ms": next_start,
+        **({"next": {"start": f"{next_start}ms"}} if next_start is not None else {}),
         "warnings": warnings,
     }
 
@@ -1978,16 +1999,19 @@ def main(argv: list[str] | None = None) -> int:
             end_ms = parse_time_ms(args.end) if args.end else None
             at_list_ms = None
             at_ms = None
-            if not (start_ms is not None or end_ms is not None):
-                raw_at = str(args.at if args.at is not None else "0")
-                if "," in raw_at:
-                    pieces = [part.strip() for part in raw_at.split(",") if part.strip()]
-                    if not pieces:
-                        raise Video2AgentError("E_BAD_TIME", "--at 为空")
-                    at_list_ms = [parse_time_ms(piece) for piece in pieces[:(16 if args.sheet else 8)]]
-                    at_ms = at_list_ms[0]
-                else:
-                    at_ms = parse_time_ms(raw_at)
+            remaining = 0
+            if args.mode == "survey" and args.at is not None:
+                raise Video2AgentError("E_ARGS", "请分别请求扫描区间和指定时间点。")
+            checks = None
+            if args.checks is not None:
+                try:
+                    checks = json.loads(args.checks)
+                except ValueError as exc:
+                    raise Video2AgentError("E_ARGS", "Expected a JSON array for --checks.") from exc
+                if not isinstance(checks, list) or args.at is not None:
+                    raise Video2AgentError("E_ARGS", "Use a list of checks with timestamps inside each item.")
+            elif not (start_ms is not None or end_ms is not None):
+                at_ms, at_list_ms, remaining = _frame_moments(args.at, sheet=args.sheet, around=args.around)
             # `count` is the natural tool-level name for "how many frames"; for a
             # dense window it used to be ignored while `max` controlled the cap.
             max_frames = args.max
@@ -1996,7 +2020,8 @@ def main(argv: list[str] | None = None) -> int:
             data = frames(cfg, args.video_id, at_ms=at_ms, count=args.count, width=args.width,
                           fmt=args.format, crop=crop, scale=args.scale, start_ms=start_ms, end_ms=end_ms,
                           fps=args.fps, max_frames=max_frames, mode=args.mode,
-                          sheet=bool(args.sheet), windows=args.windows, at_list_ms=at_list_ms)
+                          sheet=bool(args.sheet), windows=args.windows, at_list_ms=at_list_ms,
+                          around=args.around, remaining_moments=remaining, checks=checks)
             if args.out:
                 out_dir = Path(args.out)
                 out_dir.mkdir(parents=True, exist_ok=True)

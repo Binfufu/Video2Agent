@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .db import Database, media_state
+from .long_video import LONG_VIDEO_MS, SURVEY_MAX_MS, preview_times, timeline, transcript_gaps
 from .media import audio_profile, vad_capability
 from .text import normalize_text
-from .util import Video2AgentError, ensure_dir, not_ready_error
+from .util import Video2AgentError, ensure_dir, not_ready_error, stable_id
 from .visual import format_inspect_at, pick_diverse_frames, visual_frame_highlights
 
 OCR_RELIABLE_MIN = 0.5
@@ -131,7 +133,8 @@ def _cached_audio_profile(source_path: str, cache_dir: Path, *, max_gaps: int = 
     return profile
 
 
-def _contact_sheet(frames: list[dict[str, Any]], out_dir: Path, max_frames: int = 6) -> tuple[str | None, list[dict[str, Any]], int]:
+def _contact_sheet(frames: list[dict[str, Any]], out_dir: Path, max_frames: int = 6,
+                   *, revision: str | None = None) -> tuple[str | None, list[dict[str, Any]], int]:
     limit = max(1, min(16, int(max_frames or 6)))
     existing = [f for f in frames if f.get("path") and Path(str(f["path"])).exists()]
     picked = pick_diverse_frames(existing, limit)
@@ -161,7 +164,10 @@ def _contact_sheet(frames: list[dict[str, Any]], out_dir: Path, max_frames: int 
     rows = max(1, (len(raw_tiles) + columns - 1) // columns)
     sheet = Image.new("RGB", (tw * columns, (th + label_h) * rows), (20, 20, 20))
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default()
+    try:
+        font = ImageFont.load_default(size=15)
+    except TypeError:
+        font = ImageFont.load_default()
     keys: list[dict[str, Any]] = []
     for slot, (tile, frame) in enumerate(raw_tiles):
         x = (slot % columns) * tw
@@ -173,10 +179,33 @@ def _contact_sheet(frames: list[dict[str, Any]], out_dir: Path, max_frames: int 
         keys.append({"index": slot, "t_ms": int(frame.get("pts_ms") or 0),
                      "timecode": _format_ms(int(frame.get("pts_ms") or 0))})
     out_dir = ensure_dir(out_dir)
-    target = out_dir / (f"digest_sheet_{int(raw_tiles[0][1]['pts_ms'])}_"
-                        f"{int(raw_tiles[-1][1]['pts_ms'])}_{len(raw_tiles)}.jpg")
+    target = out_dir / (stable_id("digest_sheet", revision, [k["t_ms"] for k in keys]) + ".jpg")
     sheet.save(target, "JPEG", quality=85)
     return str(target), keys, len(keys)
+
+
+def _preview(cfg: Any, video: dict[str, Any], segments: list[dict[str, Any]], out_dir: Path,
+             max_frames: int) -> tuple[str | None, list[dict[str, Any]], int]:
+    """One bounded sheet; do not publish preview candidates as indexed shots."""
+    from .media import extract_frame, extract_frames_batch
+    from .pipeline import _require_media
+
+    _require_media(video)
+    source = video["source_path"]
+    times = preview_times(int(video["duration_ms"]), segments, max_frames)
+    with tempfile.TemporaryDirectory(dir=ensure_dir(out_dir), prefix="preview-") as tmp:
+        batch = extract_frames_batch(source, times, tmp, width=480, home=cfg.home)
+        if not batch:
+            for point in _evenly([{"t": t} for t in times], min(16, max_frames)):
+                t = point["t"]
+                path = Path(tmp) / f"{t}.jpg"
+                try:
+                    extract_frame(source, t, path, width=480, home=cfg.home)
+                except (OSError, Video2AgentError):
+                    continue
+                batch[t] = path
+        candidates = [{"pts_ms": t, "path": p} for t, p in sorted(batch.items())]
+        return _contact_sheet(candidates, out_dir, max_frames, revision=video.get("sha256"))
 
 
 def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 6,
@@ -184,7 +213,7 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
     if include_image:
         from .pipeline import ensure_media_ready
 
-        ensure_media_ready(cfg, video_id, need_index=True)
+        ensure_media_ready(cfg, video_id, need_index=True, allow_preview=compact)
     with Database(cfg.db_path) as db:
         db.conn.execute("BEGIN")
         video = db.get_video(video_id)
@@ -201,9 +230,15 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
     transcript: list[Any] = []
     chars = 0
     next_start = None
+    # Preserve the contiguous cursor for read(). Reserve part of the compact
+    # text budget only when a long transcript would otherwise be cut off.
+    transcript_chars = sum(len(str(seg.get("text") or "")) for seg in segments)
+    page_budget = max_chars
+    if compact and duration >= LONG_VIDEO_MS and transcript_chars > max_chars and max_chars >= 800:
+        page_budget -= min(2000, max_chars // 2)
     for seg in segments:
         text = str(seg.get("text") or "")
-        if transcript and chars + len(text) > max_chars:
+        if transcript and chars + len(text) > page_budget:
             next_start = int(seg.get("start_ms") or 0)
             break
         if compact:
@@ -240,20 +275,32 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
                 "ocr_reliable": _reliable(t.get("confidence")),
             })
     sheet, keyframes, placed = (None, [], 0)
-    if include_image:
-        sheet, keyframes, placed = _contact_sheet(frames, cfg.derived_dir / video_id / "frames", max_frames)
+    preview = (compact and include_image and duration >= LONG_VIDEO_MS and not frames
+               and video["meta"].get("media_index_pending") and media_state(video) == "ready")
+    if preview:
+        sheet, keyframes, placed = _preview(cfg, video, segments, cfg.derived_dir / video_id / "frames", max_frames)
+    elif include_image:
+        sheet, keyframes, placed = _contact_sheet(frames, cfg.derived_dir / video_id / "frames", max_frames,
+                                                 revision=video.get("sha256"))
     # Scene boundaries are already stored at ingest; exposing them costs no extra
     # work and tells the model where the picture probably changed.
     cuts = _evenly(scenes[1:], MAX_SCENE_CUTS)
     source_path = str(video.get("source_path") or "")
     audio = None
-    if media_state(video) != "deferred":
+    metrics = video["meta"].get("analysis_metrics") or {}
+    if (preview and segments and isinstance(metrics, dict)
+            and metrics.get("transcript_source") in ("asr", "cloud_asr")):
+        # No second full audio decode and VAD pass just to navigate an already
+        # transcribed long video. Do not report missing lines as silence.
+        audio = {"has_audio": True, "source": "transcript",
+                 "untranscribed_ms": transcript_gaps(segments, duration, MAX_SILENCES)}
+    elif media_state(video) != "deferred":
         audio = _cached_audio_profile(source_path, cfg.derived_dir / video_id, max_gaps=MAX_SILENCES, home=cfg.home)
     highlights = visual_frame_highlights(frames, top_k=6) if len(frames) > max(1, int(max_frames or 6)) else None
     warnings: list[dict[str, Any]] = []
     if not segments:
         warnings.append({"code": "NO_TRANSCRIPT", "message": "没有转写；digest 只含画面/OCR。"})
-    if include_image and not frames:
+    if include_image and not frames and not placed:
         warnings.append({"code": "NO_FRAMES", "message": "没有采样帧；contact sheet 为空。"})
     elif include_image and placed == 0:
         warnings.append({"code": "FRAMES_UNREADABLE", "message": "有采样帧但都读不出来；contact sheet 未生成。"})
@@ -266,17 +313,15 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         # model treat the first N characters as the whole video.
         warnings.append({
             "code": "DIGEST_SAMPLED",
-            "message": f"转写仅含前 {chars} 字符（到 {_format_ms(next_start)}），未覆盖后半段；"
+            "message": f"连续转写仅含前 {chars} 字符（到 {_format_ms(next_start)}），未覆盖全文；"
                        "若找特定内容请先按关键词检索，再按需查看画面。",
         })
-    transcript_chars = sum(len(str(seg.get("text") or "")) for seg in segments)
     low_text = (not segments) or (transcript_chars < 150)
-    analysis_metrics = (video.get("meta") or {}).get("analysis_metrics") or {}
     transcript_source = (
         "none"
         if not segments
         else (
-            (analysis_metrics.get("transcript_source") if isinstance(analysis_metrics, dict) else None)
+            (metrics.get("transcript_source") if isinstance(metrics, dict) else None)
             or segments[0].get("source")
             or "unknown"
         )
@@ -293,6 +338,7 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         "transcript_format": "lines" if compact else "objects",
         "transcript_truncated": next_start is not None,
         "next_start_ms": next_start,
+        **({"next": {"start": f"{next_start}ms"}} if next_start is not None else {}),
         "ocr": ocr_rows,
         "ocr_format": "lines" if compact else "objects",
         "ocr_total": ocr_total,
@@ -314,6 +360,23 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         "drilldown": {"transcript": True, "search": True, "frames": True, "crop": True},
         "warnings": warnings,
     }
+    if preview:
+        payload["scene_cuts"]["indexed"] = False
+        payload["review_hint"] = (
+            "总览为抽样，未检测全片镜头。对相似场景，按时间线对比多处候选及其前后画面，"
+            "避免把其他时间的人物或动作当成答案。"
+        )
+    if compact and include_image and duration >= LONG_VIDEO_MS:
+        payload["visual_navigation"] = {
+            "survey": "For multiple missing scenes, scan the relevant intervals with frames (survey). "
+                      "Use start/end in seconds. For a known time use at directly, then check adjacent frames.",
+            "step_seconds": SURVEY_MAX_MS // 1000,
+            "end_seconds": round(duration / 1000, 3),
+        }
+    if next_start is not None and page_budget != max_chars:
+        samples = timeline(segments, next_start, duration, max_chars - chars)
+        if samples:
+            payload["later_transcript_samples"] = samples
     if cues:
         # Only present when the OCR text actually looks like a score; an empty
         # field would imply "no scoring in this video" on every non-sports video.

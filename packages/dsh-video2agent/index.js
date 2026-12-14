@@ -749,8 +749,9 @@ function subtitleLanguageSetup(overview) {
 const VIDEO_ROUTING_PROMPT = `## Video2Agent — use for video tasks
 
 Respect the user's choice of source. Skip unrelated requests and requests to avoid video.
-For a supplied video or recording, use it directly. Reuse sufficient text and inspect frames for visual claims.
-For a visual sequence start with one frames sheet (start/end, windows:16). Answer once supported. Batch missing details in one frames call (comma-separated at, sheet:true, crop for small objects). Avoid repeated or overlapping scans.
+For a local video and a purely visual question at known times, use ingest with source, scope:"visual" and at to get the frames immediately. For speech, sound, general analysis or a URL, ingest normally; use wait_ms:90000 with one source needed now. Use job_id only to check progress and video_id to inspect content. Reuse sufficient text and inspect frames for visual claims.
+Known times: inspect those exact frames first. For a short sequence use one sheet (start/end, windows:16). For multiple unknown events in long videos, first locate them with frames mode:"survey" (start/end only, successive 3–6 min ranges). Batch independent ranges. Sparse samples cannot prove absence.
+For actions, use at with around:1 to see a second before and after up to five moments on one sheet. Batch close-ups with comma-separated at and crop. For counts, group continuous phases, distinguish replays and check endings. Reuse supported evidence. When observations conflict or remain uncertain, use frames checks once with their times. Omit answers for a single doubt. Never invent a second view. Expand only for unresolved order or counts. Flag uncertainty.
 For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
 For video discovery, use find with a concrete query. Choose by relevance and try a different search term only when useful.
 Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
@@ -1330,6 +1331,22 @@ function withCandidateProfileUrl(candidate) {
 
 function commandArgs(args) {
   const command = String(args.command || '')
+  if (args.checks !== undefined) {
+    if (command !== 'frames' || !args.video_id || badPositional(args.video_id)
+      || !Array.isArray(args.checks) || !args.checks.length || args.checks.length > 32
+      || ['view', 'at', 'start', 'end', 'around', 'windows', 'crop', 'scale', 'fps', 'max', 'count'].some(k => args[k] != null)
+      || (args.mode && args.mode !== 'uniform')) return null
+    const payload = JSON.stringify(args.checks)
+    if (payload.length > 16384) return null
+    return ['frames', String(args.video_id), '--checks', payload, '--json']
+  }
+  if (args.around != null && (command === 'frames' || (command === 'ingest' && args.scope === 'visual'))) {
+    if (!Number.isFinite(args.around) || args.around < 0.1 || args.around > 30
+      || args.start != null || args.end != null || args.windows != null
+      || (args.count != null && args.count !== 1) || (args.mode && args.mode !== 'uniform')
+      || args.view === 'ocr' || args.view === 'candidates'
+      || args.at == null || !String(args.at).trim() || String(args.at).split(',').length > 5) return null
+  }
   // Eight model-facing verbs; the rest are internal CLI names. One implementation
   // and one set of argv tests serve both surfaces.
   if (command === 'find') {
@@ -1352,6 +1369,15 @@ function commandArgs(args) {
     if (args.view === 'ocr') return commandArgs({ ...args, command: 'ocr-window' })
   }
   if (command === 'ingest') {
+    if (args.scope === 'visual') {
+      const src = String(args.source || '')
+      if (!path.isAbsolute(src) || /^[/\\]{2}/.test(src) || !/\.(mp4|mkv|mov|webm|m4v|avi|mpg|mpeg|ts|flv)$/i.test(src)
+        || args.force || args.video_id || args.job_id || args.campaign_id || args.video_ids || args.url
+        || args.start != null || args.end != null || args.windows != null || args.mode === 'survey'
+        || args.at == null || !String(args.at).trim() || badPositional(args.at)) return null
+      try { if (!fs.statSync(src).isFile()) return null } catch { return null }
+      return ['ingest', src, '--profile', 'source_only', '--media', 'auto', '--json']
+    }
     if (args.job_id) return commandArgs({ ...args, command: 'jobs' })
     // shortlist/campaign run before commandArgs in execute(); they have no argv.
     if (Array.isArray(args.video_ids) || args.campaign_id) return null
@@ -1482,7 +1508,13 @@ function commandArgs(args) {
     // Compact output is the point: one "m:ss text" line per segment instead of a
     // JSON object per segment (measured 118k chars -> 11.8k on an 11-minute talk).
     const out = ['transcript', String(args.video_id || ''), '--compact']
-    if (args.start) out.push('--start', String(args.start))
+    // Some hosts echo next_start_ms as start_ms. A dropped cursor silently
+    // repeats the first page. An explicit start, including zero, wins.
+    if (args.start != null && args.start !== '') out.push('--start', String(args.start))
+    else if (args.start_ms != null) {
+      if (!/^\d+$/.test(String(args.start_ms)) || !Number.isSafeInteger(Number(args.start_ms))) return null
+      out.push('--start', String(args.start_ms) + 'ms')
+    }
     if (args.end) out.push('--end', String(args.end))
     // The tool default is tighter than the CLI default: a long transcript is the
     // biggest avoidable context cost, and the reply carries next_start_ms so the
@@ -1495,6 +1527,10 @@ function commandArgs(args) {
     if (!args.video_id) return null
     const hasEdge = (v) => v !== undefined && v !== null && v !== ''
     const windowed = hasEdge(args.start) || hasEdge(args.end)
+    if (args.mode === 'survey') {
+      if (!hasEdge(args.start) || !hasEdge(args.end) || args.crop || hasEdge(args.at) || args.windows != null) return null
+      return ['frames', String(args.video_id), '--start', String(args.start), '--end', String(args.end), '--mode', 'survey', '--json']
+    }
     // --windows is a range mode: it needs both edges and ignores --at.
     if (args.windows !== undefined && args.windows !== null) {
       if (!hasEdge(args.start) || !hasEdge(args.end)) return null
@@ -1515,8 +1551,13 @@ function commandArgs(args) {
         '--mode', args.mode === 'change' ? 'change' : 'uniform')
     } else {
       out.push('--at', String(args.at), '--count', String(clampInt(args.count, 1, 1, 8)))
+      if (args.around != null) out.push('--around', String(args.around))
     }
-    if (args.sheet) out.push('--sheet')
+    // DSH can elide an image from eight individual attachments. Pack long
+    // moment lists before decoding, preserving explicit requests for originals.
+    const atParts = windowed ? [] : String(args.at).split(',').filter(s => s.trim())
+    const manyMoments = atParts.length > 7 || (atParts.length === 1 && Number(args.count) >= 8)
+    if (args.sheet || (args.sheet == null && manyMoments)) out.push('--sheet')
     if (args.crop) out.push('--crop', String(args.crop))
     if (args.scale !== undefined) out.push('--scale', String(Math.max(1, Math.min(3, Number(args.scale) || 1))))
     out.push('--json')
@@ -5637,7 +5678,7 @@ function guardWrite(req, res) {
   // access to more frames. Never retain frames, text, or a source path here.
   const reviewRounds = new Map()
   function reviewHint(session, payload, now = Date.now()) {
-    if (!session || !payload.review_hint || !payload.video_id) return payload.review_hint
+    if (!session || !payload.review_hint || !payload.video_id || payload.mode === 'survey' || payload.review) return payload.review_hint
     const key = JSON.stringify([session, payload.video_id])
     const last = reviewRounds.get(key)
     const rounds = last && now - last.time < 45000 ? last.rounds + 1 : 1
@@ -5660,11 +5701,11 @@ function guardWrite(req, res) {
       + 'lists, loadouts, reviews, recipes, travel, breaking visual topics — and search Bilibili + Douyin with find. '
       + 'Not for a static screenshot, pure audio, or a live stream. Pick one command: '
       + 'find (Bilibili by default; scope:"douyin" for Douyin, or when the Douyin search setting is enabled; scope:library searches the library; a url resolves title/cover/duration), '
-      + 'ingest (index a path/URL; video_ids starts a shortlist and returns job ids; job_id polls; campaign_id advances a campaign), '
-      + 'outline (detail:digest is the one-call index with transcript/OCR/keyframes/cuts; overview; map), '
-      + 'read (transcript with timestamps; compare packs 2-10 videos), '
-      + 'evidence (a timestamp plus its on-screen text and an optional frame), '
-      + 'frames (exact frames, windows, sheets; view:candidates for shots; view:ocr to read a window), '
+      + 'ingest (path/URL, video_ids shortlist, job_id poll, campaign_id advance), '
+      + 'outline (detail:digest for transcript/OCR/keyframes/cuts, overview, map), '
+      + 'read (timed transcript or compare 2-10 videos), '
+      + 'evidence (time, text and optional frame), '
+      + 'frames (mode:survey to locate scenes, exact frames, windows, sheets, view:candidates, view:ocr), '
       + 'perceive (motion, cuts, loops, events for fast changes and sound timing, track for motion), '
       + 'admin (list, export, ocr-index, account, douyin, doctor, setup-local-asr only after explicit consent). Call it directly at the top '
       + 'level; in a harness that only exposes run_code, wrap it in run_code (the dock card may not render); never shell out to the CLI. On failure return the error; do not invent content.',
@@ -5676,11 +5717,11 @@ function guardWrite(req, res) {
         command: {
           type: 'string',
           enum: ['find', 'ingest', 'outline', 'read', 'evidence', 'frames', 'perceive', 'admin'],
-          description: 'What to do. find: search/resolve URL. ingest: index path/URL/shortlist. outline: digest (9 keyframes + visual_highlights), overview, or map. read: transcript or compare. evidence: timestamp + text + frame. frames: sheets (use sheet:true for multi-frame scans or visual_highlights) and single-frame zoom (at + count:1) only when counting, reading small UI, or confirming an ambiguous tile; if transcript or digest already answers clearly, answer directly without extra frames. perceive: motion numbers. admin: list/export/ocr-index/account/douyin/doctor (skip for visual QA).',
+          description: 'find: search/resolve URL. ingest: index path/URL/shortlist. outline: digest (9 keyframes + visual_highlights), overview, or map. read: transcript or compare. evidence: timestamp + text + frame. frames: locate unknown events with mode:survey (start/end up to 360s); sheet:true to compare moments, at + count:1 for small details. Stop once supported. perceive: motion numbers. admin: list/export/ocr-index/account/douyin/doctor (skip for visual QA).',
         },
         scope: {
           type: 'string',
-          enum: ['auto', 'all', 'youtube', 'bilibili', 'douyin', 'youtube_bilibili', 'library', 'transcript', 'compare'],
+          enum: ['auto', 'all', 'youtube', 'bilibili', 'douyin', 'youtube_bilibili', 'library', 'transcript', 'compare', 'visual'],
           description: 'find: configured default, auto, youtube, bilibili, douyin (when requested), youtube_bilibili, all, or library. read: transcript or compare. ingest with job_id and wait_ms: transcript for questions about what was said. If transcript_ready is true, read that video_id while visual analysis continues. Omit scope to wait for full analysis.',
         },
         community: {
@@ -5753,7 +5794,7 @@ function guardWrite(req, res) {
         after: { type: 'string', description: 'find: published on/after (2026-10-01 or 7d).' },
         before: { type: 'string', description: 'find: published on/before (2026-10-26 or 30d).' },
         covers: { type: 'boolean', description: 'find: OCR covers for visual matching (default off, ~10s).' },
-        source: { type: 'string', description: 'ingest: local path or URL.' },
+        source: { type: 'string', description: 'ingest: local path or URL. For pixels only at known times, pass an absolute local video path with scope:visual and at. Returns frames without transcribing. Ingest normally for speech.' },
         url: { type: 'string', description: 'find: preview a video URL for title, cover, duration, chapters, and Bilibili parts when available. YouTube playlist URLs list entries.' },
         video_id: { type: 'string', description: 'Target video: a vid_ id, or the BV id / URL of an indexed video (resolved automatically).' },
         compare_video_ids: {
@@ -5789,9 +5830,21 @@ function guardWrite(req, res) {
           description: 'For shortlist: optional video_id -> one-sentence reason shown in the status table.',
         },
         job_id: { type: 'string', description: 'ingest: job id to poll.' },
-        wait_ms: { type: 'number', description: 'ingest: wait for one job (ms, clamped to 5000-90000). One wait per job: never loop waits over several jobs in one program; read already-finished videos instead.' },
-        language: { type: 'string', description: 'ingest: ASR language when the video has no captions (zh, en, ja, ...). Omit to auto-detect; pass it when the transcript came out in the wrong language.' },
-        at: { type: 'string', description: 'evidence/frames: one moment (01:12:34, 548s, 548000ms) or a comma list (with frames sheet:true, packs up to 16 timestamps into 1 sheet — ideal for visual_highlights.inspect_at). Evidence also accepts an ev_ ID.' },
+        wait_ms: { type: 'number', description: 'ingest: wait 5000-90000 ms with one source or job_id. Omit for background work. Never loop over jobs.' },
+        language: { type: 'string', description: 'ingest: override automatic speech language detection (zh, en, ja, ...).' },
+        at: { type: 'string', description: 'evidence/frames: one time (01:12:34, 548s, 548000ms) or comma list. Evidence also accepts an ev_ ID.' },
+        around: { type: 'number', minimum: 0.1, maximum: 30, description: 'frames or visual ingest: seconds before and after each of 1-5 at times on one sheet. No range or count.' },
+        checks: {
+          type: 'array', minItems: 1, maxItems: 32,
+          description: 'frames alone: review doubts (5 times). Only pair real observations. If unlocated use a subtitle or screen text cue instead of at (8 distinct cues max).',
+          items: { type: 'object', additionalProperties: false, properties: {
+            id: { type: 'string', maxLength: 32 },
+            at: { type: 'string', maxLength: 64, description: 'One or two times, e.g. 02:15,03:40' },
+            cue: { type: 'string', maxLength: 64 },
+            answers: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string', minLength: 1, maxLength: 64 } },
+            uncertain: { type: 'boolean' },
+          } },
+        },
         timestamp: { type: 'string', description: 'Alias of at (evidence/frames); at wins when both are set.' },
         max_images: { type: 'number', description: 'evidence: image budget for a multi-moment call (1-6).' },
         crop: { type: 'string', description: 'frames: normalized x,y,w,h (0-1).' },
@@ -5808,8 +5861,8 @@ function guardWrite(req, res) {
         max_frames: { type: 'number', description: 'perceive: decode cap (100-40000).' },
         brief: { type: 'boolean', description: 'perceive: cuts + 4 moments in surveys. Explicit event review stays detailed.' },
         max: { type: 'number', description: 'frames window: frame cap (1-15, or up to 16 with sheet:true).' },
-        mode: { type: 'string', enum: ['uniform', 'change'], description: 'frames window: uniform or change.' },
-        sheet: { type: 'boolean', description: 'frames: pack range or comma-at timestamps into 1 labelled image (up to 16 tiles; start/end >5s covers the whole range). Always set true for multi-frame scans unless you want multiple image attachments. For long videos, 2-3 range sheets suffice to survey or confirm absence — do not slice endlessly.' },
+        mode: { type: 'string', enum: ['uniform', 'change', 'survey'], description: 'frames: survey with start/end alone (up to 360s) locates short events in one labelled sheet of up to 60 scenes. For precise timing use uniform or change.' },
+        sheet: { type: 'boolean', description: 'frames: 1 labelled image for full range or up to 16 at times. Automatic for 8+ moments. For originals use <=7 at a time.' },
         windows: { type: 'number', description: 'frames: split start/end into 2-16 windows.' },
         force: { type: 'boolean', description: 'ingest: re-index an existing video.' },
         format: { type: 'string', enum: ['md', 'html', 'json', 'knowledge'], description: 'export: md/html/json/knowledge.' },
@@ -5869,7 +5922,7 @@ function guardWrite(req, res) {
         return blocks
       },
     },
-    execute: async (args, exec) => {
+    execute: async function executeVideoTool(args, exec) {
       const sessionId = String(exec?.agent?.session?.id || '')
       // Every tool path (including shortlist/campaign starts) waits for the one
       // startup engine probe/update. While it runs, no old CLI is spawned.
@@ -5906,6 +5959,10 @@ function guardWrite(req, res) {
       const cliCommand = String(argv && argv[0] || args.command || '')
       if (!argv) {
         const command = String(args.command || '')
+        if (command === 'ingest' && args.scope === 'visual') {
+          const error = { code: 'E_ARGS', message: '请提供本地视频的完整路径和要查看的时间点。链接或需要语音的问题请使用普通导入。' }
+          return { ok: false, text: JSON.stringify({ ok: false, error }), error }
+        }
         const error = {
           code: 'E_ARGS',
           message: `Missing required argument for "${command || 'unknown'}".`,
@@ -6247,6 +6304,39 @@ function guardWrite(req, res) {
       }
       const out = { ok: r.code === 0, text }
       if (error) out.error = error
+      if (out.ok && cliCommand === 'ingest' && args.scope === 'visual') {
+        const id = parseJsonObjectText(text)?.video_id
+        if (typeof id === 'string' && /^vid_[a-zA-Z0-9_-]+$/.test(id)) {
+          return executeVideoTool({
+            command: 'frames', video_id: id, at: args.at, sheet: args.sheet,
+            count: args.count, crop: args.crop, scale: args.scale, around: args.around,
+          }, exec)
+        }
+        const missing = { code: 'E_FRAME', message: '暂时无法获取画面，请使用普通导入。' }
+        return { ok: false, text: JSON.stringify({ ok: false, error: missing }), error: missing }
+      }
+      // Detached ingestion can finish during the first tool turn. Reuse the
+      // job path so scope, timeout mirrors, cancellations and setup hints match.
+      // Only the initial source call can enter this branch, never the poll.
+      if (out.ok && cliCommand === 'ingest' && args.source && !args.job_id
+        && Number.isFinite(args.wait_ms) && args.wait_ms > 0) {
+        const started = parseJsonObjectText(text)
+        const id = started?.job_id
+        if (started?.ok === true && ['queued', 'running'].includes(started.state)
+          && typeof id === 'string' && /^job_[a-zA-Z0-9_-]{1,60}$/.test(id)) {
+          try {
+            const waited = await executeVideoTool({
+              command: 'ingest', job_id: id, wait_ms: args.wait_ms, scope: args.scope,
+            }, exec)
+            const body = parseJsonObjectText(waited.text)
+            if (body?.job_id === id || jobFromCliPayload(body)?.id === id) {
+              return { ...waited, text: JSON.stringify({ ...body, job_id: id }) }
+            }
+          } catch {
+            // The start succeeded. Preserve its handle if polling failed.
+          }
+        }
+      }
       // `render` is synchronous, so the stored attachment refs travel inside the value
       // and are turned into image blocks there.
       if (visual.length) out.images = visual

@@ -4,6 +4,18 @@ In a three-clip internal check, DeepSeek V4.1 Flash with Video2Agent 0.7.0 score
 
 These scores cover twelve facts in three silent excerpts. Each model answered in Chinese in a separate session with the same clip and questions. We used these clips during development, so this is a small development comparison. It cannot establish general model parity or a gain in accuracy over 0.6.0.
 
+## What each point measured
+
+The source links and excerpt boundaries are in the table below. Times start at the beginning of each excerpt. Directions follow the viewer's perspective. Each observation earned one point. Missing or contradictory answers and lists of guesses earned zero.
+
+| Clip | Four checks | Flash + 0.7.0 | Native Astra |
+| --- | --- | ---: | ---: |
+| Agility | Runs left downhill, emerges on the right, appears at 5.0 ± 0.5 s, jumps right | 4/4 | 4/4 |
+| Eagle | Rises to the branch or above it, descends, folds its wings at 7.0 ± 0.7 s, white-headed bird in the lower left of the wide shot | 4/4 | 4/4 |
+| Droplet | Tube starts on the left, moves down, droplet separates at 4.5 ± 0.5 s, fine spray to its lower right | 3/4 | 4/4 |
+
+Flash could choose which frames to request. Astra inspected the same file directly. The models saw different numbers of frames. Flash also scored 11/12 with the previous plugin version. This test measures the combined system on these clips. The [long-video study](long-video-evidence.md) separately compares three ways of giving Flash evidence.
+
 ## 三段实拍，十二个核对点
 
 我们先固定每段视频、问题和评分标准，再让两个模型分别作答。每段各有四个核对点，每点一分。方向以观看者看到的画面为准，时间从片段开头算。漏答、给出互相矛盾的答案或只列出几种猜测均不得分。

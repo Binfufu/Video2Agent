@@ -28,6 +28,7 @@ from .links import (
     extract_ref,
     normalize_video_ref,
 )
+from .long_video import LONG_VIDEO_MS, SURVEY_MAX_MS
 from .net import assert_public_url
 from .text import (
     count_unit_matches,
@@ -1922,7 +1923,7 @@ def _analyze(
 
 
 def ensure_media_ready(cfg: Config, video_id: str, *, need_index: bool = False,
-                       prefer_direct_frames: bool = False) -> dict[str, Any]:
+                       prefer_direct_frames: bool = False, allow_preview: bool = False) -> dict[str, Any]:
     """Materialize a deferred record without blocking readers of its committed data."""
     def read_video() -> dict[str, Any]:
         with Database(cfg.db_path) as db:
@@ -1932,6 +1933,8 @@ def ensure_media_ready(cfg: Config, video_id: str, *, need_index: bool = False,
         return video
 
     def needs_index(video: dict[str, Any]) -> bool:
+        if allow_preview and _media_end(video) >= LONG_VIDEO_MS:
+            return False
         return need_index and not (prefer_direct_frames and video["meta"].get("speech_setup_needed"))
 
     def needs_upgrade(video: dict[str, Any]) -> bool:
@@ -3881,13 +3884,13 @@ def _sheet_layout(count: int, max_cols: int = 4, *, tile_size: tuple[int, int] =
 
 def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
              filename: str = "montage_sheet.jpg",
+             output_dir: Path | None = None,
+             detail: bool = False,
              max_tiles: int = 16) -> tuple[str | None, list[dict[str, Any]]]:
     """Tile picture paths into one labelled image, re-flowing to the real count.
 
-    One image with nine tiles replaces nine `frames --at` calls when the question
-    is "which of these looks like X". Tiles are 320x180, so small text still
-    needs `frames --crop --scale`; the layout has no blank cells (except a
-    seven-tile sheet, which no practical rectangle fills).
+    Standard sheets prioritize filled rows. Detail sheets maximize readable
+    area within a fixed image budget. Use originals for small text.
     """
     from PIL import Image as PILImage
     from PIL import ImageDraw, ImageFont, ImageOps
@@ -3912,12 +3915,21 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
         tile_size = (240, 240)
     else:
         tile_size = SHEET_TILE
-    tile_w, tile_h = tile_size
-    cols, rows = _sheet_layout(len(chosen), tile_size=tile_size)
+    if detail:
+        from .long_video import sheet_layout
+
+        cols, rows, tile_w, tile_h = sheet_layout(len(chosen), width, height)
+        tile_size = (tile_w, tile_h)
+    else:
+        tile_w, tile_h = tile_size
+        cols, rows = _sheet_layout(len(chosen), tile_size=tile_size)
     label_h = 22
     sheet = PILImage.new("RGB", (tile_w * cols, (tile_h + label_h) * rows), (18, 18, 18))
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default()
+    try:
+        font = ImageFont.load_default(size=17 if detail else 15)
+    except TypeError:  # Pillow before 10.1
+        font = ImageFont.load_default()
     meta: list[dict[str, Any]] = []
     for position, (thumb, tile) in enumerate(chosen):
         x = (position % cols) * tile_w
@@ -3926,15 +3938,17 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
         sheet.paste(thumb, (x + (tile_w - thumb.width) // 2, y + (tile_h - thumb.height) // 2))
         draw.rectangle((x, y + tile_h, x + tile_w - 1, y + tile_h + label_h - 1), fill=(14, 14, 14))
         label = str(tile.get("label") or "")
-        draw.text((x + 6, y + tile_h + 5), label, fill=(235, 235, 235), font=font)
+        draw.text((x + 6, y + tile_h + (2 if detail else 5)), label, fill=(235, 235, 235), font=font)
         item = {"timecode": label, "tile": position}
         if tile.get("t_ms") is not None:
             item["t_ms"] = int(tile["t_ms"])
         if tile.get("index") is not None:
             item["index"] = int(tile["index"])
         meta.append(item)
-    target = ensure_dir(cfg.derived_dir / video_id / "frames") / filename
+    target = ensure_dir(output_dir or cfg.derived_dir / video_id / "frames") / filename
     sheet.save(target, "JPEG", quality=85)
+    if detail and target.stat().st_size > 550_000:
+        sheet.save(target, "JPEG", quality=70, optimize=True)
     return str(target), meta
 
 
@@ -5115,24 +5129,102 @@ WINDOWS_MAX = 16
 WINDOWS_COARSE_MS = 10 * 60 * 1000
 
 
+def _survey_sheet(cfg: Config, video: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+    from . import survey
+
+    vid = video["id"]
+    _require_in_range(video, start_ms=start, end_ms=end)
+    folder = ensure_dir(cfg.derived_dir / vid / "frames")
+    index = survey.index_path(folder, video, start, end)
+    hit = survey.cached(index, video.get("sha256"), start, end)
+    if hit:
+        path, times = hit
+    else:
+        with tempfile.TemporaryDirectory(dir=folder.parent, prefix="survey-") as tmp:
+            points = survey.scan(video["source_path"], start, end, Path(tmp), cfg.home)
+            tiles = [{"path": str(p), "t_ms": t, "label": format_timecode(t)[:-2]} for t, p in points]
+            stage, meta = _montage(cfg, vid, tiles, output_dir=Path(tmp), max_tiles=60, detail=True)
+            if not stage:
+                raise Video2AgentError("E_FRAME", "没有可用画面。")
+            times = [item["t_ms"] for item in meta]
+            path = str(folder / (stable_id("scan", video.get("sha256"), times) + ".jpg"))
+            os.replace(stage, path)
+            if len(times) == len(points):
+                survey.publish(index, times, Path(path), Path(tmp))
+    return {"ok": True, "video_id": vid, "mode": "survey", "sheet": path, "images": [path],
+            "frame_count": len(times), "timestamps_ms": times,
+            "start_ms": start, "end_ms": end, "warnings": [],
+            "review_hint": "按行从左到右读取时间。这是抽样，不能证明某事从未发生。"
+                           "按原图核对文字、数量和相似场景，动作顺序请同时查看前后画面。"}
+
+
 def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int = 1,
            width: int = 1280, fmt: str = "jpg", crop: tuple[float, float, float, float] | None = None,
            scale: float = 1.0, start_ms: int | None = None, end_ms: int | None = None,
            fps: int = 5, max_frames: int = 12, mode: str = "uniform",
            sheet: bool = False, windows: int | None = None,
-           at_list_ms: list[int] | None = None) -> dict[str, Any]:
+           at_list_ms: list[int] | None = None, around: float | None = None,
+           remaining_moments: int = 0, checks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if checks is not None:
+        from . import review
+
+        if (any(v is not None for v in (at_ms, at_list_ms, around, start_ms, end_ms, windows, crop))
+                or mode != "uniform" or count != 1 or scale != 1 or fps != 5 or max_frames != 12):
+            raise Video2AgentError("E_ARGS", "Use checks by itself, without other sampling options.")
+        with Database(cfg.db_path) as db:
+            video = db.get_video(video_id)
+            if not video:
+                raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}")
+            duration = _media_end(video)
+            rows, moments = review.plan(checks, duration, db=db, video_id=video_id)
+        data = {"ok": True, "video_id": video_id, "images": []}
+        if moments:
+            data = frames(cfg, video_id, at_list_ms=moments, around=1, width=width, fmt=fmt)
+            if not data.get("ok", True):
+                return data
+            if len(data.get("images", [])) > 1:
+                raise Video2AgentError("E_FRAME", "Could not assemble the comparison image.")
+        review.annotate(data, rows, duration)
+        return data
+    anchors: list[int] = []
+    if around is not None:
+        if (not 0.1 <= around <= 30 or mode != "uniform" or count != 1 or windows is not None
+                or start_ms is not None or end_ms is not None or (not at_list_ms and at_ms is None)
+                or len(at_list_ms or []) > 5):
+            raise Video2AgentError("E_ARGS", "请指定 1–5 个时间点，前后间隔 0.1–30 秒，不要同时指定区间或帧数。")
+        sheet = True
+        if not at_list_ms:
+            assert at_ms is not None
+            at_list_ms = [at_ms]
+    if mode == "survey" and (start_ms is None or end_ms is None or start_ms < 0 or end_ms <= start_ms
+                             or crop or at_list_ms or at_ms is not None or windows is not None):
+        raise Video2AgentError("E_ARGS", "请单独指定扫描的起止时间，不要同时请求裁剪、时间点或分窗。")
     if windows is not None and (start_ms is None or end_ms is None):
         raise Video2AgentError(
             "E_ARGS",
             "--windows 需要同时给 --start 和 --end",
             "例如 frames ID --start 00:04:00 --end 00:09:00 --windows 6。",
         )
-    ensure_media_ready(cfg, video_id, need_index=True, prefer_direct_frames=True)
+    ensure_media_ready(cfg, video_id, need_index=True, prefer_direct_frames=True, allow_preview=True)
     with Database(cfg.db_path) as db:
+        db.conn.execute("BEGIN")
         video = db.get_video(video_id)
         if not video:
             raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}", "Run video2agent list.")
         _require_media(video)
+        if mode == "survey":
+            fitted = _fit_request_times(video, start_ms=start_ms, end_ms=end_ms)
+            left, right = int(fitted["start_ms"]), int(fitted["end_ms"])
+            if right <= left:
+                raise Video2AgentError("E_ARGS", "扫描区间为空。")
+            # A final partial minute often gets folded into the last chunk.
+            # Keep the same frame cap and avoid losing the ending.
+            near_end = 0 <= _media_end(video) - right <= 1000
+            if right - left > SURVEY_MAX_MS + (60_000 if near_end else 0):
+                edge = format_timecode(left + SURVEY_MAX_MS)
+                raise Video2AgentError("E_ARGS", "扫描范围较长，请分段查看。",
+                                       f"先看到 {edge}，再从该时间继续，每段最多 6 分钟。")
+            return _survey_sheet(cfg, video, left, right)
         windowed = start_ms is not None or end_ms is not None
         multi_at = False
         dense_meta: dict[str, Any] = {}
@@ -5200,7 +5292,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             cap = WINDOWS_MAX if sheet else 8
             times = []
             seen_req: set[int] = set()
-            for raw_t in at_list_ms:
+            for pos, raw_t in enumerate(at_list_ms, 1):
                 fitted = _fit_request_times(video, at_ms=int(raw_t))
                 fitted_t = int(fitted["at_ms"] or 0)
                 _require_in_range(video, at_ms=fitted_t)
@@ -5208,10 +5300,18 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                     seen_req.add(fitted_t)
                     times.append(fitted_t)
                     if len(times) >= cap:
+                        remaining_moments += len(at_list_ms) - pos
                         break
             if not times:
                 _require_in_range(video, at_ms=0)
                 times = [0]
+            if around is not None:
+                # Fit centers before expanding: a near-end offset must never
+                # invalidate a real event. Reuse overlapping samples.
+                step = round(around * 1000)
+                last = max(0, _media_end(video) - 200)
+                anchors = sorted({min(t, last) for t in times})
+                times = sorted({max(0, min(last, t + dt)) for t in anchors for dt in (-step, 0, step)})
             dense_warnings = []
         else:
             if at_ms is None:
@@ -5235,8 +5335,22 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             tt = last_ms if last_ms is not None and t > last_ms else t
             if tt not in planned:
                 planned.append(tt)
+        batch_prefix = f"evidence_batch_{uuid4().hex}"
+        speech = {}
+        if (video.get("status") == "ready" and media_end >= LONG_VIDEO_MS
+                and (sheet or windows is not None) and len(planned) > 1):
+            for t in planned:
+                segment = db.get_segment_at(video_id, t)
+                if segment:
+                    text = " ".join(str(segment.get("text") or "").split())
+                    excerpt = text[:80] + ("…" if len(text) > 80 else "")
+                    if excerpt and excerpt not in speech.values():
+                        speech[t] = excerpt
+            if len(speech) > 6:
+                keys = sorted(speech)
+                speech = {t: speech[t] for t in (keys[round(i * (len(keys) - 1) / 5)] for i in range(6))}
         if len(planned) > 1:
-            # A sheet returns 320px tiles. Keep 2x oversampling without
+            # Small detail sheets can use up to 640px per tile without
             # encoding a full-size intermediate JPEG for every tile. Crops
             # and change ranking still use their normal resolution.
             batch_width = width
@@ -5245,7 +5359,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             batch = extract_frames_batch(
                 video["source_path"], planned, out_dir,
                 width=0 if crop else batch_width, fmt=fmt,
-                prefix=f"evidence_batch_{int(time.time() * 1000)}", home=cfg.home)
+                prefix=batch_prefix, home=cfg.home)
         for i, t in enumerate(times):
             # A window or `--count 8` can walk past the last addressable frame.
             # Clamp it and drop duplicates instead of returning the same frame twice.
@@ -5347,6 +5461,11 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 severity="info",
             ))
     result = {"ok": True, "video_id": video_id, "images": images, "warnings": warnings}
+    if remaining_moments:
+        warnings.append(_warn("MOMENTS_CAPPED", f"末尾还有 {remaining_moments} 个时间点未查看，请分批请求。"))
+        result["remaining_moments"] = remaining_moments
+    if anchors:
+        result["anchors_ms"] = anchors
     if 0 < media_end <= 60_000 and images:
         # Short clips can trigger dozens of equivalent single-frame requests.
         # This is guidance only. Keep all original evidence and allow a closer
@@ -5359,13 +5478,44 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
     if dense_meta:
         result.update({"window": dense_meta, "mode": dense_meta.get("mode"),
                        "frame_count": len(images)})
+
+    def render_sheet(tiles: list[dict[str, Any]], prefix: str) -> tuple[str | None, list[dict[str, Any]]]:
+        # Two reviews can share endpoints and count but differ in the middle.
+        # Do not replace the first one's evidence with the second one's picture.
+        key = stable_id("v", video.get("sha256"), [tile["t_ms"] for tile in tiles], crop, scale, width, fmt,
+                        "detail" if media_end >= LONG_VIDEO_MS else "standard")
+        path, meta = _montage(cfg, video_id, tiles, filename=f"{prefix}_{key}.jpg",
+                              detail=media_end >= LONG_VIDEO_MS)
+        if path:
+            for item in meta:
+                if item.get("t_ms") in speech:
+                    item["transcript_excerpt"] = speech[item["t_ms"]]
+            # The caller receives only the montage. Retire just this request's
+            # private intermediates, never single frames or shared cache entries.
+            for raw in set(batch.values()).union(Path(im["path"]) for im in images):
+                if raw.parent == out_dir and raw.name.startswith(batch_prefix + "_"):
+                    try:
+                        raw.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return path, meta
+
     if windows is not None:
         tiles = [{"path": str(im["path"]), "label": str(im["timecode"]),
                   "t_ms": int(im["t_ms"])} for im in images]
-        sheet_path, sheet_tiles = _montage(
-            cfg, video_id, tiles,
-            filename=f"coverage_sheet_{int(times[0])}_{int(times[-1])}_{len(tiles)}.jpg")
+        sheet_path, sheet_tiles = render_sheet(tiles, "coverage_sheet")
         result.update({"windows": windows_meta, **coverage, "frame_count": len(images)})
+        # covered_ms describes the requested windows, not continuous viewing.
+        # Use actual returned frames so a failed decode cannot hide a gap.
+        if media_end >= LONG_VIDEO_MS and tiles:
+            samples = [start, *(tile["t_ms"] for tile in tiles), end]
+            gap = max(b - a for a, b in zip(samples, samples[1:]))
+            if gap >= 10_000:
+                result["largest_sample_gap_ms"] = gap
+                result["sampling_hint"] = (
+                    "Brief events may fall between samples. If the target is missing, "
+                    "use survey on the relevant interval (start/end only, up to 360 seconds)."
+                )
         if sheet_path:
             result.update({
                 "sheet": sheet_path,
@@ -5389,9 +5539,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 remedy="要看全部帧就缩小窗口或对具体时刻用 --at。",
             ))
         sheet_prefix = "moments_sheet" if multi_at else "window_sheet"
-        sheet_path, sheet_tiles = _montage(
-            cfg, video_id, tiles,
-            filename=f"{sheet_prefix}_{int(min(times))}_{int(max(times))}_{len(tiles)}.jpg")
+        sheet_path, sheet_tiles = render_sheet(tiles, sheet_prefix)
         if sheet_path:
             result.update({
                 "sheet": sheet_path,
