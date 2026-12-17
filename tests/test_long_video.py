@@ -308,6 +308,45 @@ class LongVideoTests(unittest.TestCase):
             points.append((t, path))
         self.assertEqual([t for t, _ in select(points, 0, 2000, 2)], [600, 1600])
 
+    def test_coarse_survey_recovers_legible_detail_only_in_a_nearby_similar_view(self):
+        from video2agent.survey import select
+
+        scene = Image.new("L", (384, 216), 55)
+        # Retain structure even in the 16 × 12 view-comparison thumbnail.
+        for x in range(0, 384, 64):
+            scene.paste(160, (x, 0, x + 32, 216))
+        caption = scene.copy()
+        for x in range(20, 220, 4):
+            caption.paste(245, (x, 160, x + 2, 196))
+        plain, titled = self.cfg.home / "plain.png", self.cfg.home / "title.png"
+        scene.save(plain)
+        caption.save(titled)
+
+        def pick(span, offset):
+            middle = span // 120
+            return select([(middle, plain), (middle + offset, titled)], 0, span, 60)
+
+        self.assertEqual(pick(180000, 750), [(2250, titled)])
+        self.assertEqual(pick(360000, 2000), [(3000, plain)])
+        self.assertEqual(pick(60000, 300), [(500, plain)])
+        # A cut must not replace the central view just because it has more text.
+        caption.point(lambda x: 255 - x).save(titled)
+        self.assertEqual(pick(180000, 750), [(1500, plain)])
+
+    def test_coarse_survey_protects_dark_scene_changes(self):
+        import numpy as np
+
+        from video2agent.survey import _same_view
+
+        wide = np.zeros((12, 16, 3), dtype=np.float32)
+        wide[5:7, 6:10] = 70
+        close = np.zeros_like(wide)
+        close[2:9, 10:14] = 70
+        self.assertLess(np.abs(wide - close).mean(), 15)
+        self.assertFalse(_same_view(wide, close))
+        self.assertFalse(_same_view(wide, np.zeros_like(wide)))
+        self.assertTrue(_same_view(wide, wide + 4))
+
     def test_survey_reuses_only_intact_frames_for_same_source_and_interval(self):
         from video2agent.util import sha256_file
 

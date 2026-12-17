@@ -526,7 +526,10 @@ assert.equal(toolProperties.playlist.type, 'boolean')
 assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
 assert.match(toolProperties.admin_action.description, /explicit user consent/)
 assert.equal(toolProperties.model.type, 'string')
-const { roi, events, track, compare_video_id, community, playlist, model, around, checks, ...otherToolProperties } = toolProperties
+const { roi, events, track, compare_video_id, community, playlist, model, around, checks, creator, cursor, ...otherToolProperties } = toolProperties
+assert.equal(creator.type, 'string')
+assert.equal(cursor.type, 'string')
+assert.ok(JSON.stringify({ creator, cursor }).length <= 210, 'keep both listing options compact')
 assert.equal(checks.maxItems, 32)
 assert.equal(checks.items.properties.answers.maxItems, 2)
 assert.ok(JSON.stringify(checks).length <= 700, 'keep review options compact')
@@ -1973,6 +1976,29 @@ assert.equal(pluginModule.__test.workerEligible({ command: 'perceive' }), true)
 // produced, so the CLI surface stays the single implementation.
 assert.equal(commandArgs({ command: 'find', query: 'q' })[0], 'discover')
 assert.equal(commandArgs({ command: 'find', query: 'q', scope: 'library' })[0], 'search')
+{
+  const find = { command: 'find', creator: '123', cursor: 'abc:24' }
+  assert.deepEqual(commandArgs(find), ['discover', '--creator', '123', '--limit', '24', '--cursor', 'abc:24', '--no-covers', '--json'])
+  assert.equal(pluginModule.__test.workerEligible(find), false)
+  for (const bad of [{ creator: '--home' }, { cursor: '--out' }, { query: 'x' }, { scope: 'library' }, { creator: undefined }]) {
+    assert.equal(commandArgs({ ...find, ...bad }), null)
+  }
+  const local = { command: 'read', video_id: 'vid', queries: ['a', ' a ', ...'bcdefghi'] }
+  assert.deepEqual(commandArgs(local), ['search', 'a', '--video', 'vid', '--limit', '2', '--json', '--queries', ...'bcdefgh', '--compact'])
+  assert.equal(commandArgs({ ...local, video_id: undefined }), null)
+  assert.equal(commandArgs({ ...local, queries: ['a', '--home'] }), null)
+  const warning = { message: 'Missing one source. '.repeat(8) }
+  const queries = ['a', 'b']
+  const original = { ok: true, queries, groups: queries.map(query => ({ query, warnings: [warning] })),
+    warnings: queries.map(query => ({ ...warning, query })),
+    results: queries.map((snippet, start_ms) => ({ video_id: 'vid', title: 'A long title '.repeat(9), snippet, start_ms })) }
+  const compact = pluginModule.__test.reduceLocalMatches(original)
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(original).length)
+  assert.deepEqual(compact.results.map(row => ({ ...compact.common_hit_fields, ...row })), original.results)
+  assert.deepEqual(compact.warning_order.map(([g, w]) => ({ ...compact.warnings[w], query: compact.groups[g].query })), original.warnings)
+  assert.deepEqual(compact.groups.map(({ warning_ids, ...g }) => ({ ...g, warnings: warning_ids.map(i => compact.warnings[i]) })), original.groups)
+  assert.equal(pluginModule.__test.reduceLocalMatches(compact), compact)
+}
 const searchWindow = commandArgs({ command: 'find', query: 'q', scope: 'library', video_id: 'v', start: '00:02:00', end: '00:03:00' })
 assert.equal(flagValue(searchWindow, '--start'), '00:02:00')
 assert.equal(flagValue(searchWindow, '--end'), '00:03:00')
@@ -2219,6 +2245,24 @@ assert.equal(decodeURIComponent(frameUrl.split('id=')[1]), 'vid_x/frame_00000.jp
       assert.equal(browser.status, 200)
       assert.equal(browser.body, fs.readFileSync(localPath, 'utf8'))
     }
+    const originals = Array.from({ length: 8 }, (_, i) => {
+      const file = path.join(path.dirname(goodFrame), 'moment_' + i + '.jpg')
+      fs.writeFileSync(file, fs.readFileSync(goodFrame), { flag: 'wx' })
+      return { path: file, t_ms: i * 1000 }
+    })
+    fs.writeFileSync(path.join(fakeDir, 'frames'), `
+      process.stdout.write(JSON.stringify({ok: true, video_id: 'vid_x', images: ${JSON.stringify(originals)}}));
+    `)
+    const start = savedImages.length
+    const reply = await registeredTool.execute({ command: 'frames', video_id: 'vid_x', at: '0,1,2,3,4,5,6,7', sheet: false })
+    const data = JSON.parse(reply.text)
+    assert.equal(savedImages.length - start, 7)
+    assert.deepEqual(data.image_attached, [true, true, true, true, true, true, true, false])
+    assert.equal(data.image_urls.length, 8)
+    assert.equal(data.frames[7].t_ms, 7000)
+    assert.ok(data.warnings.some(w => w.code === 'IMAGES_PARTIAL'))
+    const window = await registeredTool.execute({ command: 'frames', video_id: 'vid_x', start: 0, end: 8, sheet: false })
+    assert.deepEqual(JSON.parse(window.text).image_attached, data.image_attached)
   } finally {
     __test.stopWorker()
     process.chdir(originalCwd)
@@ -2398,6 +2442,11 @@ assert.equal(failedStatus.phase, 'error', 'a failed start must leave a visible s
   try {
     process.env.VIDEO2AGENT_BIN = process.execPath
     const found = await registeredTool.execute({ command: 'find', query: 'fake query' }, { agent: { session: { id: 'sess-find' } } })
+    const creatorList = await registeredTool.execute({ command: 'find', creator: '123' }, { agent: { session: { id: 'sess-list' } } })
+    assert.equal(creatorList.ok, true)
+    assert.equal(JSON.parse(creatorList.text).next_step, undefined)
+    assert.equal(fs.existsSync(__test.discoveryStatusPath('sess-list')), false)
+    assert.equal(JSON.parse(fs.readFileSync(__test.discoveryLastPath('sess-list'), 'utf8')).candidates[0].video_id, 'BV1fake00001')
     assert.equal(found.ok, true, 'a find call must succeed: ' + String(found.text).slice(0, 300))
     const last = JSON.parse(fs.readFileSync(__test.discoveryLastPath('sess-find'), 'utf8'))
     assert.equal(last.candidates[0].video_id, 'BV1fake00001', 'find must persist its candidates for the shortlist')

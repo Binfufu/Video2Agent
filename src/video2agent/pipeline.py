@@ -3239,7 +3239,8 @@ def search_queries(cfg: Config, queries: list[str], *, video_id: str | None = No
     it, and each group reports its own empty/warnings state so a synonym miss
     is not hidden by another variant's hit.
     """
-    queries = [str(q).strip() for q in queries if str(q or "").strip()][:8]
+    unique = list(dict.fromkeys(str(q).strip() for q in queries if str(q or "").strip()))
+    queries = unique[:8]
     if not queries:
         raise Video2AgentError("E_QUERY", "至少需要一个检索词。", "传入 query 或 queries。")
     groups: list[dict[str, Any]] = []
@@ -3266,6 +3267,7 @@ def search_queries(cfg: Config, queries: list[str], *, video_id: str | None = No
                 merged[key] = item
     results = sorted(merged.values(), key=lambda r: float(r.get("score") or 0), reverse=True)[:limit]
     return {"ok": True, "queries": queries, "results": results, "empty": not results,
+            **({"unsearched_queries": unique[8:]} if len(unique) > 8 else {}),
             "groups": groups, "warnings": all_warnings, "next": {"cursor": None}}
 
 def ocr_index(cfg: Config, video_id: str, *, dry_run: bool = False,
@@ -3946,7 +3948,7 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
             item["index"] = int(tile["index"])
         meta.append(item)
     target = ensure_dir(output_dir or cfg.derived_dir / video_id / "frames") / filename
-    sheet.save(target, "JPEG", quality=85)
+    sheet.save(target, "JPEG", quality=85, optimize=detail and filename.startswith("moments_sheet_"))
     if detail and target.stat().st_size > 550_000:
         sheet.save(target, "JPEG", quality=70, optimize=True)
     return str(target), meta
@@ -5037,7 +5039,8 @@ def _normalize_crop(crop: tuple[float, float, float, float] | str | None) -> tup
     return crop
 
 
-def _crop_image(path: Path, crop: tuple[float, float, float, float] | str | None, scale: float) -> tuple[Path, dict[str, Any] | None]:
+def _crop_image(path: Path, crop: tuple[float, float, float, float] | str | None, scale: float,
+                *, private: bool = False) -> tuple[Path, dict[str, Any] | None]:
     """Crop normalized x,y,w,h from a frame and optionally upscale it."""
     norm = _normalize_crop(crop)
     if not norm:
@@ -5055,8 +5058,10 @@ def _crop_image(path: Path, crop: tuple[float, float, float, float] | str | None
         factor = max(1.0, min(3.0, float(scale or 1.0)))
         if factor > 1.0:
             out = out.resize((max(1, int(out.width * factor)), max(1, int(out.height * factor))), Image.Resampling.LANCZOS)
-        target = path.with_name(path.stem + "_crop" + path.suffix)
-        out.save(target, quality=92)
+    # Only a newly decoded, request-private intermediate can become its crop.
+    # Never mutate an earlier evidence file or a caller-owned source.
+    target = path if private else path.with_name(path.stem + "_crop" + path.suffix)
+    out.save(target, quality=92)
     return target, {"crop": {"x": x, "y": y, "w": cw, "h": ch}, "scale": factor, "box_px": list(box),
                      "width": out.width, "height": out.height}
 
@@ -5371,19 +5376,21 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             out = batch.get(t)
             if out is not None:
                 try:
-                    final_path, crop_meta = _crop_image(out, crop, scale)
+                    own = out.parent == out_dir and out.name.startswith(batch_prefix + "_")
+                    final_path, crop_meta = _crop_image(out, crop, scale, private=own)
                     images.append({"t_ms": t, "path": str(final_path), "timecode": format_timecode(t),
                                    **({"crop": crop_meta} if crop_meta else {})})
                     continue
                 except Exception:
                     pass
-            out = out_dir / f"evidence_{t}_{i}.{fmt}"
+            raw_prefix = batch_prefix if crop else "evidence"
+            out = out_dir / f"{raw_prefix}_{t}_{i}.{fmt}"
             # A crop is a detail request: decode at source width, not the
             # thumbnail width used for the full-frame default.
             extract_width = 0 if crop else width
             try:
                 extract_frame(video["source_path"], t, out, width=extract_width, fmt=fmt, home=cfg.home)
-                final_path, crop_meta = _crop_image(out, crop, scale)
+                final_path, crop_meta = _crop_image(out, crop, scale, private=bool(crop))
                 images.append({"t_ms": t, "path": str(final_path), "timecode": format_timecode(t),
                                **({"crop": crop_meta} if crop_meta else {})})
             except Exception as first_error:
@@ -5392,9 +5399,9 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 # `--count 8` request at frame two (reproduced in review).
                 if last_ms is not None and t != last_ms and last_ms not in seen:
                     try:
-                        retry_out = out_dir / f"evidence_{last_ms}_{i}.{fmt}"
+                        retry_out = out_dir / f"{raw_prefix}_{last_ms}_{i}.{fmt}"
                         extract_frame(video["source_path"], last_ms, retry_out, width=extract_width, fmt=fmt, home=cfg.home)
-                        retry_path, retry_meta = _crop_image(retry_out, crop, scale)
+                        retry_path, retry_meta = _crop_image(retry_out, crop, scale, private=bool(crop))
                         seen.add(last_ms)
                         images.append({"t_ms": last_ms, "path": str(retry_path),
                                        "timecode": format_timecode(last_ms),

@@ -665,13 +665,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "Search videos across YouTube, Bilibili (B站), or Douyin (抖音), or pass 'url' to preview title/duration/uploader without downloading. "
                 "Default platform='auto' routes English/non-Chinese queries to YouTube (with fast fallback to Bilibili if unreachable) and Chinese queries to Bilibili; "
                 "set platform='youtube'|'bilibili'|'douyin'|'youtube_bilibili'|'all' when a specific platform is requested. "
-                "URL previews include chapters and Bilibili parts when available. YouTube playlist URLs list entries."
+                "URL previews include chapters and Bilibili parts when available. YouTube playlist URLs list entries. "
+                "Use creator alone to list Bilibili uploads. Continue with creator and next_cursor as cursor until complete. Stop if blocked."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "url": {"type": "string"},
+                    "creator": {"type": "string", "description": "Bilibili UID or space URL. Metadata only."},
+                    "cursor": {"type": "string", "description": "Continue a creator list from next_cursor."},
                     "community": {
                         "type": "boolean",
                         "default": False,
@@ -696,7 +699,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "uploader": {"type": "string"},
                     "after": {"type": "string"},
                     "before": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30,
+                              "description": "Defaults to 24 uploads for creator or 8 search results."},
                 },
                 "additionalProperties": False,
             },
@@ -1612,6 +1616,19 @@ class McpServer:
 
         cli._require_deps()
         cfg = self._load_cfg()
+        if args.get("creator") is not None:
+            from .creator import discover_creator
+
+            if (any(args.get(k) for k in ("query", "url", "uploader", "before", "after", "community", "playlist"))
+                    or args.get("platform", "auto") not in ("auto", "bilibili")
+                    or args.get("sort", "default") != "default"):
+                raise Video2AgentError("E_ARGS", "请单独提供 B 站主页或 UID。")
+            data = discover_creator(cfg, _require_str(args, "creator"),
+                                    cursor=_require_str(args, "cursor") if "cursor" in args else None,
+                                    limit=_int_arg(args, "limit", 24, low=1, high=30))
+            return _tool_ok(_redact_payload(data))
+        if "cursor" in args:
+            raise Video2AgentError("E_ARGS", "续查投稿时请同时提供主页或 UID。")
         url = args.get("url")
         if url:
             data = cli.resolve_info(

@@ -26,6 +26,23 @@
 
 Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compare tutorials, follow a lecture or trace a change in a screen recording. Connect through MCP or the native DSH plugin.
 
+> **New in 0.8.0 · From one Bilibili profile to five videos worth watching**
+>
+> “Here’s a creator I follow. Find their five most watched job-hunting videos from the past year. Compare the first 30 seconds of each. Which opening works best, and why? Link to the originals.”
+>
+> Give your agent a profile URL or UID to filter uploads by title, date and views. In one signed-in test, Video2Agent listed all **308 public uploads in 14.6 seconds** with no duplicates or video downloads. That timing covers the list only. Viewing and analysis come next.
+
+<details>
+<summary>What else improved in 0.8.0?</summary>
+
+- **Spot names on screen.** Across six handpicked video segments, 3 of 360 preview tiles switched to nearby frames showing the names and roles of two interviewees. The tile count stayed the same.
+- **Follow a pen through turns.** With the same 16 points per path, the number of frames where the tracked position was within 3 pixels rose from **434 to 458** out of 490 scorable frames in one handwriting clip, measured at 160 × 90.
+- **Read less repeated text.** DSH can list shared titles, sources and warnings once when searching one video for several phrases. Replaying 33 search responses reduced their text length by **45.8%** while preserving every field. This figure covers search responses only.
+
+Creator lists require browser support. Some profiles require sign-in. If access is interrupted, your agent can report progress and resume once access returns.
+
+</details>
+
 **Three clips. Twelve details. One miss.** On the same silent footage, DeepSeek V4.1 Flash with Video2Agent matched native GPT‑6.3 Astra on the dog’s route and the eagle’s wing movements. Only Astra placed the tiny spray of water on the correct side.
 
 | Same video, same question | Flash + Video2Agent | GPT‑6.3 Astra |

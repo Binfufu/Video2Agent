@@ -13,6 +13,8 @@ from PIL import Image
 from .media import _ffmpeg
 from .util import Video2AgentError, run, stable_id
 
+COARSE_MS = 180_000
+
 
 def index_path(folder: Path, video: dict, start: int, end: int) -> Path | None:
     """Only a local file with an indexed identity can reuse a scan."""
@@ -24,7 +26,8 @@ def index_path(folder: Path, video: dict, start: int, end: int) -> Path | None:
     except OSError:
         return None
     # Bump the version for changes to sampling, selection or layout.
-    key = stable_id("survey_v2", video["sha256"], stat.st_size, stat.st_mtime_ns, start, end, length=32)
+    version = "survey_detail_v1" if end - start >= COARSE_MS else "survey_v2"
+    key = stable_id(version, video["sha256"], stat.st_size, stat.st_mtime_ns, start, end, length=32)
     return folder / (key + ".json")
 
 
@@ -92,15 +95,42 @@ def _sample(source: str, start: int, span: int, count: int, tmp: Path, home: Pat
     return points
 
 
+def _same_view(left: np.ndarray, right: np.ndarray) -> bool:
+    # Similar mean colors alone can confuse a dark wide shot with a close-up.
+    if np.abs(left - right).mean() > 15:
+        return False
+    a = left.mean(axis=2)
+    b = right.mean(axis=2)
+    a -= a.mean()
+    b -= b.mean()
+    scale = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return scale > 0 and float((a * b).sum()) >= 0.85 * scale
+
+
+def _edge_density(mono: Image.Image) -> float:
+    # Count strong edges in both directions on a subset of the decoded pixels.
+    # The 96 px thumbnail used for scene changes erases small lettering.
+    if min(mono.size) < 2:
+        return 0.0
+    pixels = np.asarray(mono, dtype=np.int16)
+    horizontal = np.abs(np.diff(pixels[::4], axis=1))
+    vertical = np.abs(np.diff(pixels[:, ::4], axis=0))
+    return float((horizontal > 24).mean() + (vertical > 24).mean())
+
+
 def select(points: list[tuple[int, Path]], start: int, end: int, count: int) -> list[tuple[int, Path]]:
     """Keep time coverage. Within each slot favor clear, visually distinct shots."""
+    detail: dict[int, float] = {}
     bins: dict[int, list[tuple[int, Path, np.ndarray, float]]] = {}
     for t, path in points:
         if not start <= t < end:
             continue
         with Image.open(path) as image:
             tiny = np.asarray(image.convert("RGB").resize((16, 12)), dtype=np.float32)
-            gray = np.asarray(image.convert("L").resize((96, 54)), dtype=np.float32)
+            mono = image.convert("L")
+            gray = np.asarray(mono.resize((96, 54)), dtype=np.float32)
+            if end - start >= COARSE_MS:
+                detail[t] = _edge_density(mono)
         # Penalize fades and motion blur. Limit the influence of texture so a
         # static caption cannot dominate a genuine cut.
         sharp = min(1.0, float(np.abs(np.diff(gray, axis=1)).mean()) / 8)
@@ -130,7 +160,16 @@ def select(points: list[tuple[int, Path]], start: int, end: int, count: int) -> 
     selected = []
     best = int(totals.argmax())
     for group, parents in reversed(choices):
-        t, path, _, _ = group[best]
+        t, path, view, _ = group[best]
+        if detail:
+            # Only replace a nearby, similar view when substantial detail
+            # appears. Keep brief inserts and the original slot boundaries.
+            original = t
+            threshold = 1.5 * detail[t] + 0.005
+            for alt, candidate, other, _ in group:
+                if (abs(alt - original) <= 1600 and detail[alt] > threshold
+                        and _same_view(view, other)):
+                    t, path, threshold = alt, candidate, detail[alt]
         selected.append((t, path))
         if parents is not None:
             best = int(parents[best])

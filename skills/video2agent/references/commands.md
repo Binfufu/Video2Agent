@@ -1,14 +1,27 @@
 # Commands: the eight tool verbs → CLI
 
+For a Bilibili creator, use `find(creator:"509330030")`, MCP `video_discover(creator:"509330030")`
+or `video2agent discover --creator 509330030 --json`. A space URL also works.
+This lists public uploads only. Do not start ingest for a list request.
+Use each candidate's `video_id` (BV), URL, title, date, duration and play count to filter.
+Tools return 24 at a time by default. The shell returns all collected items unless limited.
+Keep the same creator and pass `next_cursor` as `cursor` (`--cursor`) until `complete`.
+If `blocked`, report coverage and the message, then stop. Resume after access returns.
+Omit the cursor for a fresh list. To index an older selection use its URL as `source`.
+
+For a single indexed video use `read(video_id, queries)` for timed matches.
+Each result inherits `common_hit_fields`. Group `warning_ids` index `warnings` from zero.
+Search any `unsearched_queries` separately before concluding a term was absent.
+
 The tool exposes eight verbs. The CLI keeps the full names; the Host maps the
 verbs onto them, so a script can use either.
 
 | verb | key params | CLI |
 |---|---|---|
-| `find` | `query`, `uploader`, `after`, `before`, `covers`, `limit`; `scope:"library"` with optional `start` / `end`; `url` | `discover` / `search` / `resolve` |
+| `find` | `creator` with optional `cursor` or `limit`; `query`, `uploader`, `after`, `before`, `covers`, `limit`; `scope:"library"` with optional `start` / `end`; `url` | `discover` / `search` / `resolve` |
 | `ingest` | `source`; `video_ids` + `default_selected` + `primary`; `job_id` + `wait_ms` (optional `scope:"transcript"`); `campaign_id` | `ingest` / `shortlist` / `jobs` / `campaign` |
 | `outline` | `video_id`, `detail` (`digest` \| `overview` \| `map`), `count`, `max_chars`, `start`, `end` | `digest` / `overview` / `map` |
-| `read` | `video_id`, `scope` (`transcript` \| `compare`), `start`, `end`, `max_chars`, `aspects` | `transcript` / `compare` |
+| `read` | `video_id`, optional `query` or `queries`, `scope` (`transcript` \| `compare`), `start`, `end`, `max_chars`, `aspects` | `transcript` / `search` / `compare` |
 | `evidence` | `video_id`, `at` (time or a saved `ev_…` ID), `images`, `max_images`, `ocr_tiles` | `evidence` |
 | `frames` | `video_id`, `at` / `start`+`end`, `count`, `fps`, `max`, `mode`, `sheet`, `windows`, `crop`, `scale`; `view:"candidates"` / `"ocr"` | `frames` / `candidates` / `ocr-window` |
 | `perceive` | `video_id`, `start`, `end`, `fps`, `max_frames`, `brief` | `perceive` |

@@ -164,7 +164,7 @@ def _write_offered(cfg: Any, merged: list[str]) -> None:
     os.replace(tmp, target)
 
 
-def remember_offered(cfg: Any, candidates: list[dict[str, Any]]) -> None:
+def remember_offered(cfg: Any, candidates: list[dict[str, Any]], *, capacity: int = 24) -> None:
     """Record the video ids a discover just offered (union, newest last).
 
     The point is to make "index the top hit without asking" impossible for every
@@ -183,10 +183,9 @@ def remember_offered(cfg: Any, candidates: list[dict[str, Any]]) -> None:
                 merged = [str(v) for v in existing["video_ids"] if v]
         except Exception:
             merged = []
-        for vid in ids:
-            if vid not in merged:
-                merged.append(vid)
-        merged = merged[-24:]
+        latest = dict.fromkeys(ids)
+        merged = [vid for vid in merged if vid not in latest] + list(latest)
+        merged = merged[-capacity:]
         _write_offered(cfg, merged)
 
 
@@ -451,6 +450,12 @@ def _print_discover(data: dict[str, Any]) -> None:
         dur = format_duration(c.get("duration_ms")) if c.get("duration_ms") else "?"
         print(f"{i:>2}. {c.get('title')}  ({dur})  {c.get('uploader') or ''}")
         print(f"    {c.get('url')}")
+    if data.get("creator"):
+        print(f"已获取 {data['collected']} / {data['total'] if data['total'] is not None else '?'} 条投稿")
+        if data.get("message"):
+            print(data["message"])
+        if data.get("next_cursor"):
+            print(f"继续读取：--creator {data['creator']} --cursor {data['next_cursor']}")
     if data.get("cover_sheet"):
         print(f"covers: {data['cover_sheet']}")
 
@@ -619,10 +624,12 @@ def _make_parser() -> argparse.ArgumentParser:
     bag.add_argument("--clear", action="store_true", help="Forget the saved login")
 
     d = cmd("discover", "Find candidate videos across YouTube, Bilibili, and Douyin")
-    d.add_argument("query")
+    d.add_argument("query", nargs="?")
+    d.add_argument("--creator", help="Bilibili creator UID or space URL. List uploads without downloading videos.")
+    d.add_argument("--cursor", help="Continue the same creator listing using next_cursor")
     d.add_argument("--platform", choices=["auto", "all", "bilibili", "douyin", "youtube", "youtube_bilibili"], default="auto",
                    help="Search source (default auto: uses query language + settings preference)")
-    d.add_argument("--limit", type=int, default=8)
+    d.add_argument("--limit", type=int, help="Keyword default: 8. Creator default: all collected uploads.")
     d.add_argument("--no-covers", action="store_true")
     d.add_argument("--out", default=None, help="Save JSON result")
     # Narrow a broad keyword search to one uploader / one time window, which is
@@ -1644,7 +1651,18 @@ def main(argv: list[str] | None = None) -> int:
             _emit(data, as_json)
             return 0
         if args.command == "discover":
-            if args.platform == "auto":
+            if args.creator is None and args.limit is None:
+                args.limit = 8
+            if args.creator is not None:
+                from .creator import discover_creator
+
+                if (args.query or args.uploader or args.before or args.after
+                        or args.platform not in ("auto", "bilibili")):
+                    raise Video2AgentError("E_ARGS", "请单独提供 B 站主页或 UID。")
+                data = discover_creator(cfg, args.creator, cursor=args.cursor, limit=args.limit)
+            elif not args.query or args.cursor is not None:
+                raise Video2AgentError("E_ARGS", "请输入关键词，或用 --creator 指定 B 站主页。")
+            elif args.platform == "auto":
                 from .discover import discover_auto
 
                 data = discover_auto(args.query, cfg, limit=args.limit, covers=not args.no_covers,
@@ -1682,7 +1700,10 @@ def main(argv: list[str] | None = None) -> int:
             # Remember what was offered. Ingest refuses a video from this list until the
             # user chooses (card confirm passes --confirm) — otherwise nothing stops a
             # caller, including a shell command, from indexing the top hit silently.
-            remember_offered(cfg, data.get("candidates") or [])
+            if args.creator is not None:
+                remember_offered(cfg, data["candidates"], capacity=max(24, data["collected"]))
+            else:
+                remember_offered(cfg, data.get("candidates") or [])
             if args.out:
                 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
                 Path(args.out).write_text(json_dumps(data, indent=2), encoding="utf-8")

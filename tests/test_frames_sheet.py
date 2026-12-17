@@ -46,6 +46,44 @@ class FramesSheetTests(unittest.TestCase):
                 pipeline.frames(self.cfg, VID, start_ms=0, end_ms=1000, fps=4, **options)
                 self.assertEqual(batch.call_args.kwargs["width"], expected)
 
+    def test_moment_sheet_optimization_preserves_decoded_pixels(self):
+        raw = Path(self.tmp.name) / "scene.jpg"
+        pic = Image.new("RGB", (640, 360), "navy")
+        pic.paste("white", (70, 30, 250, 310))
+        pic.save(raw)
+        tiles = [{"path": str(raw), "label": str(i), "t_ms": i * 1000} for i in range(8)]
+        ordinary, _ = pipeline._montage(self.cfg, VID, tiles, detail=True, filename="regular.jpg")
+        packed, _ = pipeline._montage(self.cfg, VID, tiles, detail=True, filename="moments_sheet_test.jpg")
+        with Image.open(ordinary) as a, Image.open(packed) as b:
+            self.assertEqual(a.size, b.size)
+            self.assertEqual(a.tobytes(), b.tobytes())
+
+    def test_crop_keeps_only_the_requested_pixels_and_preserves_previous_evidence(self):
+        with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
+            previous = pipeline.frames(self.cfg, VID, at_ms=500)
+            path = Path(previous["images"][0]["path"])
+            original = path.read_bytes()
+            cropped = pipeline.frames(self.cfg, VID, at_list_ms=[500, 750], crop=(0, 0, .5, .5))
+            paths = {Path(im["path"]) for im in cropped["images"]}
+            self.assertEqual(set(path.parent.glob("*.jpg")), paths | {path})
+            self.assertEqual(path.read_bytes(), original)
+            for frame in paths:
+                with Image.open(frame) as im:
+                    self.assertEqual(im.size, (160, 90))
+
+    def test_private_batch_crops_are_not_retained_alongside_originals(self):
+        def batch(src, ts, folder, *, prefix, **kwargs):
+            files = {t: folder / f"{prefix}_{t}.jpg" for t in ts}
+            for t, path in files.items():
+                fake_extract(src, t, path)
+            return files
+
+        with patch.object(pipeline, "extract_frames_batch", side_effect=batch):
+            data = pipeline.frames(self.cfg, VID, at_list_ms=[50, 110], crop=(0, .5, 1, .5))
+        files = [Path(im["path"]) for im in data["images"]]
+        self.assertEqual(set(files), set(files[0].parent.glob("*.jpg")))
+        self.assertEqual(len(files), 2)
+
     def test_window_sheet_is_one_image_with_a_tile_per_frame(self):
         with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
             data = pipeline.frames(self.cfg, VID, start_ms=1_000, end_ms=4_000,

@@ -289,10 +289,43 @@ def track_patch(
     return _polyline(points, reason, budget)
 
 
+def _fit_turns(samples: np.ndarray, kept: list[int]) -> list[int]:
+    """Minimize total squared position error within the existing point budget."""
+    # Score all source frames, but bound the graph of possible endpoints.
+    # Always include the greedy solution, even on very dense recordings.
+    n = len(samples)
+    grid = np.arange(n) if n <= 128 else np.union1d(kept, np.linspace(0, n - 1, 96, dtype=int))
+    t, x, y = samples.T
+    t = t - t[0]
+    # Prefix moments give the residual for each line segment in constant time.
+    moments = np.cumsum([np.ones(n), t, t*t, x, y, x*t, y*t, x*x + y*y], axis=1)
+    left, right = np.triu_indices(len(grid), 1)
+    i, j = grid[left], grid[right]
+    dt = t[j] - t[i]
+    vx, vy = (x[j] - x[i]) / dt, (y[j] - y[i]) / dt
+    ax, ay = x[i] - vx*t[i], y[i] - vy*t[i]
+    count, st, st2, sx, sy, sxt, syt, norm = moments[:, j] - moments[:, i]
+    residual = (norm + (ax*ax + ay*ay)*count + 2*(ax*vx + ay*vy)*st + (vx*vx + vy*vy)*st2
+                - 2*(ax*sx + ay*sy + vx*sxt + vy*syt))
+    cost = np.full((len(grid), len(grid)), np.inf)
+    cost[right, left] = np.maximum(0., residual)
+    best = cost[:, 0]
+    parents = []
+    for _ in range(2, len(kept)):
+        scores = cost + best
+        parent = scores.argmin(axis=1)
+        parents.append(parent)
+        best = scores[np.arange(len(grid)), parent]
+    path = [len(grid) - 1]
+    for parent in reversed(parents):
+        path.append(parent[path[-1]])
+    return [0] + [int(grid[k]) for k in reversed(path)]
+
+
 def _polyline(points: list[tuple[float, int, int]], reason: str | None, budget: int) -> dict[str, Any]:
     if len(points) < 2:
         return {"path": points, "frames": len(points), "stop": reason or "insufficient"}
-    samples = np.asarray(points)
+    samples = np.asarray(points, dtype=np.float64)
     kept = [0, len(points) - 1]
     # Retain changes in speed as well as direction. A purely spatial line
     # simplifier drops the moment an element stops or changes velocity.
@@ -307,5 +340,15 @@ def _polyline(points: list[tuple[float, int, int]], reason: str | None, budget: 
             break
         kept.append(worst)
         kept.sort()
+    # Skip simple tracks. Never trade a worse peak error for a better mean.
+    if error[worst] > 9 and len(kept) > 2 and np.diff(times).min() >= 0.001:
+        trial = _fit_turns(samples, kept)
+        residual = np.zeros_like(times)
+        for column in (1, 2):
+            fitted = np.interp(times, times[trial], samples[trial, column])
+            residual += (samples[:, column] - fitted) ** 2
+        if residual.max() <= error[worst] and residual.sum() < error.sum():
+            kept, error = trial, residual
+            worst = int(error.argmax())
     return {"path": [points[i] for i in kept], "frames": len(points), "stop": reason,
             "max_error_px": round(float(np.sqrt(error[worst])), 3)}

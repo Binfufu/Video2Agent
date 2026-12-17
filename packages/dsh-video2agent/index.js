@@ -753,7 +753,7 @@ For a local video and a purely visual question at known times, use ingest with s
 Known times: inspect those exact frames first. For a short sequence use one sheet (start/end, windows:16). For multiple unknown events in long videos, first locate them with frames mode:"survey" (start/end only, successive 3–6 min ranges). Batch independent ranges. Sparse samples cannot prove absence.
 For actions, use at with around:1 to see a second before and after up to five moments on one sheet. Batch close-ups with comma-separated at and crop. For counts, group continuous phases, distinguish replays and check endings. Reuse supported evidence. When observations conflict or remain uncertain, use frames checks once with their times. Omit answers for a single doubt. Never invent a second view. Expand only for unresolved order or counts. Flag uncertainty.
 For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
-For video discovery, use find with a concrete query. Choose by relevance and try a different search term only when useful.
+Use find with a concrete query. Try a different search term only when useful. For Bilibili uploads use find with creator alone, then creator and cursor until complete or blocked. Do not ingest for list requests.
 Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
 For custom analysis you can use code on authorized local media. Keep private recordings local unless the user agrees otherwise.
 When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.`
@@ -830,6 +830,7 @@ let WORKER_QUEUE = Promise.resolve()
 
 function workerEligible(args) {
   const command = String((args && args.command) || '')
+  if (command === 'find' && args.creator != null) return false
   if (!WORKER_COMMANDS.has(command)) return false
   if (command === 'admin') return !ADMIN_WRITE_ACTIONS.has(String((args && (args.admin_action || args.action)) || ''))
   return true
@@ -1329,6 +1330,55 @@ function withCandidateProfileUrl(candidate) {
   return { ...candidate, profile_url: 'https://www.douyin.com/user/' + secUid }
 }
 
+function searchTerms(args) {
+  const terms = [args.query, ...(Array.isArray(args.queries) ? args.queries : [])]
+  return [...new Set(terms.filter(term => typeof term === 'string').map(term => term.trim()).filter(Boolean))]
+}
+
+// Preserve every match and the scope of every warning. Only share fields
+// when the result can be reconstructed and actually becomes shorter.
+function reduceLocalMatches(page) {
+  if (!page?.ok || !Array.isArray(page.queries) || !Array.isArray(page.groups)
+    || !Array.isArray(page.warnings) || !Array.isArray(page.results)
+    || page.warning_order || page.common_hit_fields || page.groups.some(g => !g || g.warning_ids)
+    || page.warnings.some(w => !w || typeof w.query !== 'string')) return page
+  const out = { ...page }
+  const first = page.results[0]
+  if (first?.video_id && page.results.length > 1 && page.results.every(r => r?.video_id === first.video_id)) {
+    const shared = {}
+    for (const k of ['video_id', 'title', 'source', 'modalities', 'confidence', 'visual_types']) {
+      if (first[k] !== undefined && page.results.every(r => JSON.stringify(r[k]) === JSON.stringify(first[k]))) {
+        shared[k] = first[k]
+      }
+    }
+    out.common_hit_fields = shared
+    out.results = page.results.map(r => Object.fromEntries(Object.entries(r).filter(([k]) => !Object.hasOwn(shared, k))))
+  }
+  const warnings = []
+  const ids = new Map()
+  function ref(w) {
+    const key = JSON.stringify(w)
+    if (!ids.has(key)) {
+      ids.set(key, warnings.length)
+      warnings.push(w)
+    }
+    return ids.get(key)
+  }
+  out.warning_order = []
+  for (const { query, ...rest } of page.warnings) {
+    const i = page.groups.findIndex(g => g.query === query)
+    if (i < 0) return page
+    out.warning_order.push([i, ref(rest)])
+  }
+  out.groups = page.groups.map(g => {
+    if (!Array.isArray(g.warnings) || !g.warnings.length) return g
+    const { warnings, ...remain } = g
+    return { ...remain, warning_ids: warnings.map(ref) }
+  })
+  out.warnings = warnings
+  return JSON.stringify(out).length < JSON.stringify(page).length ? out : page
+}
+
 function commandArgs(args) {
   const command = String(args.command || '')
   if (args.checks !== undefined) {
@@ -1350,6 +1400,16 @@ function commandArgs(args) {
   // Eight model-facing verbs; the rest are internal CLI names. One implementation
   // and one set of argv tests serve both surfaces.
   if (command === 'find') {
+    if (args.creator != null) {
+      if (typeof args.creator !== 'string' || !args.creator.trim() || badPositional(args.creator.trim())
+        || args.query || args.queries || args.url || args.uploader || args.before || args.after || args.community || args.playlist
+        || (args.scope && !['auto', 'bilibili'].includes(args.scope))
+        || (args.cursor != null && (typeof args.cursor !== 'string' || !args.cursor.trim() || badPositional(args.cursor)))) return null
+      const out = ['discover', '--creator', args.creator.trim(), '--limit', String(clampInt(args.limit, 24, 1, 30))]
+      if (args.cursor != null) out.push('--cursor', args.cursor)
+      return [...out, '--no-covers', '--json']
+    }
+    if (args.cursor != null) return null
     if (args.url && !args.query) return commandArgs({ ...args, command: 'resolve' })
     return commandArgs({ ...args, command: args.scope === 'library' ? 'search' : 'discover' })
   }
@@ -1361,6 +1421,12 @@ function commandArgs(args) {
   }
   if (command === 'read') {
     const compare = args.scope === 'compare' || Array.isArray(args.compare_video_ids)
+    if (!compare && (args.query || args.queries?.length)) {
+      if (!args.video_id) return null
+      const limit = args.limit ?? (searchTerms(args).length > 1 ? 2 : 5)
+      const out = commandArgs({ ...args, command: 'search', limit })
+      return out && [...out, '--compact']
+    }
     return commandArgs({ ...args, command: compare ? 'compare' : 'transcript' })
   }
   if (command === 'frames') {
@@ -1578,9 +1644,8 @@ function commandArgs(args) {
     return out
   }
   if (command === 'search') {
-    const variants = Array.isArray(args.queries) ? args.queries.map(String).map((q) => q.trim()).filter(Boolean) : []
-    const query = String(args.query || variants[0] || '')
-    if (!query || badPositional(query)) return null
+    const [query, ...variants] = searchTerms(args)
+    if (!query || badPositional(query) || variants.some(badPositional)) return null
     if (args.video_id && badPositional(args.video_id)) return null
     // An empty --video made the CLI filter on an empty id; only pass it when real.
     const out = ['search', query, '--limit', String(clampInt(args.limit, 8, 1, 20)), '--json']
@@ -5703,7 +5768,7 @@ function guardWrite(req, res) {
       + 'find (Bilibili by default; scope:"douyin" for Douyin, or when the Douyin search setting is enabled; scope:library searches the library; a url resolves title/cover/duration), '
       + 'ingest (path/URL, video_ids shortlist, job_id poll, campaign_id advance), '
       + 'outline (detail:digest for transcript/OCR/keyframes/cuts, overview, map), '
-      + 'read (timed transcript or compare 2-10 videos), '
+      + 'read (timed transcript, search one video with queries or compare 2-10 videos), '
       + 'evidence (time, text and optional frame), '
       + 'frames (mode:survey to locate scenes, exact frames, windows, sheets, view:candidates, view:ocr), '
       + 'perceive (motion, cuts, loops, events for fast changes and sound timing, track for motion), '
@@ -5717,12 +5782,12 @@ function guardWrite(req, res) {
         command: {
           type: 'string',
           enum: ['find', 'ingest', 'outline', 'read', 'evidence', 'frames', 'perceive', 'admin'],
-          description: 'find: search/resolve URL. ingest: index path/URL/shortlist. outline: digest (9 keyframes + visual_highlights), overview, or map. read: transcript or compare. evidence: timestamp + text + frame. frames: locate unknown events with mode:survey (start/end up to 360s); sheet:true to compare moments, at + count:1 for small details. Stop once supported. perceive: motion numbers. admin: list/export/ocr-index/account/douyin/doctor (skip for visual QA).',
+          description: 'find: keyword, URL or creator. ingest: index path/URL/selection. outline: digest, overview or map. read: transcript, timed matches or compare. evidence: time + text + frame. frames: mode:survey for unknown events (up to 360s), sheet:true to compare, at + count:1 for detail. Stop once supported. perceive: motion. admin: library or setup.',
         },
         scope: {
           type: 'string',
           enum: ['auto', 'all', 'youtube', 'bilibili', 'douyin', 'youtube_bilibili', 'library', 'transcript', 'compare', 'visual'],
-          description: 'find: configured default, auto, youtube, bilibili, douyin (when requested), youtube_bilibili, all, or library. read: transcript or compare. ingest with job_id and wait_ms: transcript for questions about what was said. If transcript_ready is true, read that video_id while visual analysis continues. Omit scope to wait for full analysis.',
+          description: 'find: platform or library, douyin on request. read: transcript or compare. ingest with job_id and wait_ms: use transcript for speech. When transcript_ready, read video_id during visual analysis. Omit for full analysis.',
         },
         community: {
           type: 'boolean',
@@ -5782,13 +5847,15 @@ function guardWrite(req, res) {
         folder_id: { type: 'number', description: 'account favorites: folder id.' },
         days: { type: 'number', description: 'account history/analyze: window in days (default 30).' },
         account_source: { type: 'string', enum: ['favorites', 'history'], description: 'account analyze/classify-plan: favorites or history.' },
-        query: { type: 'string', description: 'find: keyword. evidence/frames: unused.' },
+        creator: { type: 'string', description: 'find: Bilibili UID or space URL. List uploads only.' },
+        cursor: { type: 'string', description: 'find: use next_cursor with creator until complete or blocked.' },
+        query: { type: 'string', description: 'find: keyword. read with video_id: search within this video.' },
         queries: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          maxItems: 8,
-          description: 'find (scope library): up to 8 query variants.',
+          maxItems: 32,
+          description: 'read with video_id or find (scope library): 8 distinct terms per call. Retry unsearched_queries separately.',
         },
         uploader: { type: 'string', description: 'find: uploader name or numeric UID.' },
         after: { type: 'string', description: 'find: published on/after (2026-10-01 or 7d).' },
@@ -5970,7 +6037,7 @@ function guardWrite(req, res) {
         }
         return { ok: false, text: JSON.stringify({ ok: false, error }), error }
       }
-      const searchId = cliCommand === 'discover' ? crypto.randomUUID() : ''
+      const searchId = cliCommand === 'discover' && !args.creator ? crypto.randomUUID() : ''
       if (searchId) {
         // A new search replaces the previous status line; there is no pending
         // card or interrupt marker left to clear.
@@ -6076,7 +6143,11 @@ function guardWrite(req, res) {
       // discover is search-only. It returns candidates to the model but does not
       // publish a card: the model filters them and calls shortlist. This is what
       // prevents ten searches from producing ten candidate cards.
-      if (cliCommand === 'discover') {
+      if (cliCommand === 'discover' && args.creator) {
+        // A listing is not a request to start a selection card or index videos.
+        const listing = r.code === 0 && parseJsonObjectText(raw)
+        if (listing?.candidates?.length) writeDiscoveryLast({ query: listing.query, candidates: listing.candidates }, sessionId)
+      } else if (cliCommand === 'discover') {
         if (r.code === 0) {
           try {
             const parsed = JSON.parse(raw)
@@ -6164,8 +6235,10 @@ function guardWrite(req, res) {
           const batchedFramesAt = command === 'frames' && !windowedFrames && String(args.at || '').includes(',')
           const framesAtCount = batchedFramesAt ? Math.min(8, String(args.at).split(',').map((s) => s.trim()).filter(Boolean).length || 1) : clampInt(args.count, 1, 1, 8)
           const frameCap = Number(args.count) > 1 ? clampInt(args.count, 12, 1, 15) : clampInt(args.max, 12, 1, 15)
+          // DSH can omit a middle image from eight originals. Preserve the
+          // full URL and timestamp list and identify the attached subset.
           const budget = command === 'frames'
-            ? (parsed.sheet ? 1 : windowedFrames ? frameCap : framesAtCount)
+            ? (parsed.sheet ? 1 : Math.min(7, windowedFrames ? frameCap : framesAtCount))
             : command === 'digest' || command === 'candidates' ? 1
               : batchedAt ? clampInt(args.max_images, 6, 0, 6) : clampInt(args.images, 2, 0, 6)
           const source = Array.isArray(parsed.images) ? parsed.images : []
@@ -6297,7 +6370,15 @@ function guardWrite(req, res) {
       if (r.code === 0 && !visualCommand) {
         try {
           const parsed = JSON.parse(text)
-          if (parsed && typeof parsed === 'object') text = JSON.stringify(redactTextPaths(parsed))
+          if (parsed && typeof parsed === 'object') {
+            const page = redactTextPaths(parsed)
+            const result = cliCommand === 'search' && args.command === 'read' ? reduceLocalMatches(page) : page
+            if (cliCommand === 'search' && result.ok) {
+              const remaining = searchTerms(args).slice(8)
+              if (remaining.length) result.unsearched_queries = remaining
+            }
+            text = JSON.stringify(result)
+          }
         } catch {
           // non-JSON output is left alone
         }
@@ -6368,4 +6449,4 @@ function guardWrite(req, res) {
 }
 // Test-only surface: the Node harness asserts the argv the tool would run and the
 // merged settings precedence without spawning the CLI.
-export const __test = { commandArgs, readMergedSettings, jobFromCliPayload, frameUrlFor, doctorFailure, redactTextPaths, workerEligible, runWorker, stopWorker, workerPid, parseJsonObjectText, asrExtraForModel, needsSpeechSetup }
+export const __test = { commandArgs, reduceLocalMatches, readMergedSettings, jobFromCliPayload, frameUrlFor, doctorFailure, redactTextPaths, workerEligible, runWorker, stopWorker, workerPid, parseJsonObjectText, asrExtraForModel, needsSpeechSetup }

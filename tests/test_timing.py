@@ -60,6 +60,34 @@ class TimingTests(unittest.TestCase):
         self.assertIn((40, 50, 30), r["path"])
         self.assertIn((50, 42, 30), r["path"])
 
+    def test_curved_track_keeps_turns_with_same_point_budget(self):
+        from video2agent.timing import _polyline
+
+        t = np.arange(120) * 30.
+        x = np.round(55 + 13 * np.sin(t / 124) + 6 * np.cos(t / 54))
+        y = np.round(30 + 6 * np.cos(t / 110))
+        pts = list(zip(t, x, y))
+        result = _polyline(pts, "lost", 16)
+        self.assertEqual(result["stop"], "lost")
+        self.assertEqual(len(result["path"]), 16)
+        self.assertEqual(result["path"][::15], [pts[0], pts[-1]])
+        times, px, py = np.asarray(result["path"]).T
+        error = np.hypot(x - np.interp(t, times, px), y - np.interp(t, times, py))
+        self.assertLess(float(np.mean(error ** 2)), 7)
+        self.assertAlmostEqual(result["max_error_px"], error.max(), places=3)
+
+    def test_bounded_polyline_preserves_actual_times_and_simple_motion(self):
+        from video2agent.timing import _polyline
+
+        pts = [(1_000_000. + i * 7.5 + (i % 3), i % 40, 20) for i in range(1000)]
+        for budget in (2, 16, 64):
+            path = _polyline(pts, None, budget)["path"]
+            self.assertLessEqual(len(path), budget)
+            self.assertEqual(path, sorted(set(path)))
+            self.assertTrue(set(path) <= set(pts))
+        still = [(ts, 10, 20) for ts, _, _ in pts]
+        self.assertEqual(_polyline(still, None, 16)["path"], [still[0], still[-1]])
+
     def test_ambiguous_or_lost(self):
         for im, reason in [(self.frame(30, 45), "ambiguous"), (self.frame(), "lost")]:
             r = track_patch([(0, self.frame(35)), (10, im)], center=(35, 30), search=16)

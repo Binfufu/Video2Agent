@@ -44,7 +44,7 @@ Use `video2agent` for video tasks. Custom code may analyze authorized local medi
 
 ### 1. Find
 
-Use `find(query)` or preview a link with `find(url)`. Set `scope` to narrow the platforms. Pass recommended IDs in `default_selected` with `primary` and `video_ids`. Use `campaign:true` for more than one batch.
+Use `find(query, scope)` or `find(url)`. List Bilibili uploads with `find(creator: UID or space URL)`. Continue with `cursor:next_cursor` until complete or blocked. Pass `default_selected`, `primary`, `video_ids` to ingest. Multiple batches: `campaign:true`.
 
 ### 2. Ingest
 
@@ -61,7 +61,7 @@ timestamped transcript/OCR lines, keyframes, scene cuts, and coverage. Then:
   reply carries `next_start_ms`, so continue instead of asking for the whole file.
 - compare 2-10 videos → `read` (`scope:"compare"`) with `compare_video_ids` and
   `aspects`.
-- Search across spelling and phrasing variants with 2–8 `queries` in `find(scope:"library")`.
+- Search 2–8 variants with `read(video_id, queries)` or `find(scope:"library", queries)`.
 - a zero-hit search is not proof: read `NO_MATCH`, `OCR_NOT_INDEXED`,
   `OCR_INDEX_PARTIAL`; they say whether the text was ever read.
 

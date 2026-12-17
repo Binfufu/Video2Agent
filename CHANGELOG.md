@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 (2026-12-18)
+
+- Give your agent a Bilibili space link or UID to list public uploads, with BV IDs, titles, dates, durations and play counts. Filter the list before downloading anything. If access is interrupted, the agent can report progress and resume. This feature needs browser support and may require Bilibili sign-in.
+- In longer video overviews, nearby frames from the same scene can surface short-lived details such as a speaker's name. Motion tracks can preserve more turns within the same point limit.
+- Search one indexed video for several phrases in DSH. Repeated details are shared across matches, and the agent can see which terms still need a search.
+- Frame links and timestamps stay available when DSH can only attach some of the requested images. Cropped images and multi-moment sheets use less storage where possible.
+
 ## 0.7.1 (2026-12-15)
 
 - Ask your agent to recheck conflicting observations in a single image. It can compare up to five moments, see what happened a second before and after each, and use a short quote to locate a scene. Missing evidence and deferred checks are flagged separately.
