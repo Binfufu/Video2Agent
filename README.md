@@ -238,7 +238,7 @@ Every citation binds to the exact frame returned (`HH:MM:SS`). Unread on-screen 
 
 <h2 id="native-dsh-plugin--cli">Native DSH Plugin &amp; CLI</h2>
 
-In addition to standard MCP clients, Video2Agent ships as a **first-class native plugin for DeepSeek Harness (DSH)** (`dsh-video2agent`, available on the [DSH Plugin Marketplace](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)) and as a standalone **CLI**, sharing the exact same `~/.video2agent` local library and credentials.
+In addition to standard MCP clients, Video2Agent ships as a **first-class native plugin for DeepSeek Harness (DSH)** (`dsh-video2agent`, available on the [DSH Plugin Marketplace](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)) and as a standalone **CLI**, sharing the exact same `~/.video2agent` local library and credentials.
 
 - **Native DSH enhancements:** automatic link preview (cover, title, duration) right above the composer, live per-session processing status strip, 1–10 video batch queue management, `/video` command, and one-click environment/account settings cards.
 
@@ -292,7 +292,7 @@ video2agent doctor
 - [Long-video runtime &amp; memory benchmark](docs/LONG-VIDEO-BENCH.md)
 - [Limits, budgets &amp; known failure modes](docs/LIMITS.md)
 - [Bilibili subtitles &amp; account notes](docs/BILIBILI-SUBTITLES.md)
-- [DSH Plugin Marketplace listing](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)
+- [DSH Plugin Marketplace listing](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)
 
 ## Contributing
 

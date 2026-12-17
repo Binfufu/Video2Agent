@@ -30,6 +30,7 @@ dependencies = [
 ]
 
 [project.urls]
+"DSH Plugin" = "https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/"
 Repository = "https://github.com/Harm0ny-AI/Video2Agent"
 Homepage = "https://github.com/Harm0ny-AI/Video2Agent#readme"
 Issues = "https://github.com/Harm0ny-AI/Video2Agent/issues"

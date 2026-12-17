@@ -235,7 +235,7 @@ video2agent ui
 
 <h2 id="原生-dsh-插件与命令行">原生 DSH 插件与命令行</h2>
 
-除了接入任意标准 MCP 客户端，Video2Agent 还提供 **DeepSeek Harness (DSH) 一等原生插件**（`dsh-video2agent`，已上架 [DSH 插件市场](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)）和独立命令行 **CLI**，各端共享同一份 `~/.video2agent` 本地视频库与登录态。
+除了接入任意标准 MCP 客户端，Video2Agent 还提供 **DeepSeek Harness (DSH) 一等原生插件**（`dsh-video2agent`，已上架 [DSH 插件市场](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)）和独立命令行 **CLI**，各端共享同一份 `~/.video2agent` 本地视频库与登录态。
 
 - **DSH 原生增强体验：** 输入框粘贴链接自动识别并预览封面/标题/时长、会话内实时处理进度状态条、1–10 条视频批量队列、`/video` 快捷命令，以及设置页一键环境体检与 B 站/抖音登录卡片。
 
@@ -289,7 +289,7 @@ video2agent doctor
 - [长视频耗时与内存实测](docs/LONG-VIDEO-BENCH.md)
 - [边界、配额与已知限制](docs/LIMITS.md)
 - [B 站字幕与登录说明](docs/BILIBILI-SUBTITLES.md)
-- [DSH 插件市场页面](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)
+- [DSH 插件市场页面](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)
 
 ## 参与贡献
 
