@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.2 (2026-12-22)
+
+### Open a recording and go straight to the action
+
+- Open a local video by path for a timestamped overview without waiting for transcription. Reuse the preview ID to inspect a moment. In the same MCP session, omit the time to see the overview again.
+- Short previews keep the first and last frames and show more distinct changes in between.
+- In a local comparison with 0.8.0 on 20 long videos, median time to extract 16 frames fell from **3.26 to 1.98 seconds** for timeline previews and **1.53 to 1.04 seconds** for samples 250 ms apart. All 640 pairs of 480-pixel-wide frames matched pixel for pixel. Timings cover extraction only.
+
+### Find the source and replay the full quote
+
+- Search can match a phrase split across adjacent subtitles and return the full time range. On 72 such phrases from nine MIT lectures, the first result matched the reference interval **72 times**, up from **47** in 0.8.0.
+- DSH now prompts the agent to look for original uploads and replays, including follow-ups without a link. For content questions, it encourages checking the relevant passage or frames. For listing requests, the agent can stop after finding the titles.
+
+### More reliable downloads and frame requests
+
+- If a Bilibili media server fails or times out, Video2Agent can retry the affected audio or video track on another server supplied by Bilibili. Healthy connections and retry limits stay unchanged.
+- Fixed a case where a failed subtitle request could leave a silent video marked as a completed download.
+- Fixed a problem where reading frames could consume the next request from a connected agent.
+
+Thanks to [@yngtu](https://github.com/yngtu) for isolating the Bilibili server failure, testing backup links and proposing a fix in [#5](https://github.com/Harm0ny-AI/Video2Agent/pull/5).
+
 ## 0.8.0 (2026-12-18)
 
 - Give your agent a Bilibili space link or UID to list public uploads, with BV IDs, titles, dates, durations and play counts. Filter the list before downloading anything. If access is interrupted, the agent can report progress and resume. This feature needs browser support and may require Bilibili sign-in.

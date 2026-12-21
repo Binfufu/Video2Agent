@@ -22,7 +22,7 @@ def _row(vid, status, updated):
 
 class GcSafetyTest(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-gc-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-gc-"))))
         self.db = Database(self.cfg.db_path)
         for vid, status in (("vid_analyzing", "analyzing"), ("vid_ready", "ready")):
             self.db.upsert_video(_row(vid, status, "2026-01-02T00:00:00+00:00"))

@@ -334,6 +334,9 @@ def install_hint(tool: str) -> str:
 def _subprocess_kwargs(cwd: str | Path | None = None) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
+        # The MCP server owns stdin. FFmpeg's interactive reader must never
+        # consume bytes from the next JSON-RPC request while decoding frames.
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,

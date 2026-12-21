@@ -15,7 +15,7 @@ class DouyinLogoutTests(unittest.TestCase):
     def setUp(self):
         promo = Path(__file__).resolve().parents[1] / ".promo"
         promo.mkdir(exist_ok=True)
-        self.cfg = load_config(Path(tempfile.mkdtemp(prefix="douyin-logout-", dir=promo)))
+        self.cfg = load_config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="douyin-logout-", dir=promo))))
         self.store = self.cfg.home / "cookies" / "douyin.txt"
         browser._write_netscape([{"name": "sessionid", "value": "login", "domain": ".douyin.com"}], self.store)
         self.profile = self.cfg.home / "browser-profiles" / "douyin"

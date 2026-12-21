@@ -10,48 +10,35 @@ description: >-
   reviews, recipes, walkthroughs). Skip incidental mentions and unrelated tasks.
 ---
 
-# Video2Agent (MCP Workflow)
+# Video2Agent
 
-Give answers grounded in the actual video: transcript/captions, on-screen text (OCR), structure, motion metrics, and exact source-frame screenshots.
+For a local video, pass the absolute path as `video_frames.video_id`. Add `at` for a known moment or omit times for a 10-frame overview. Reuse the returned ID. This registers the file without transcription.
 
-## Proactive Trigger Rule
+- Narrow a search with `start`, `end` and `windows`. Use short ranges with `fps` for motion. Crop or inspect one frame for fine details. Stop when supported.
+- For dialogue, use `video_ingest` and `video_read`. For remote videos, start with a URL or search.
+- For product tests, game builds, tutorials and demos where video is the best source, try `video_discover` before a general web search.
+- Reuse evidence. Custom analysis may read authorized local media. With the same Python installation and library, use `video2agent.observation.open_source(cfg, video_id, revision=state["revision"])` as a read-only context manager. A revision grants no permission. Otherwise use available evidence or frame tools.
 
-For video tasks, use the smallest useful set of tools. Reuse available evidence. For custom analysis, local code may read media already authorized for this task. With access to the same local Python installation and library, use `video2agent.observation.open_source(cfg, video_id, revision=state["revision"])` as a read-only context manager. A revision identifies content and grants no permission. If unavailable, use existing evidence or frame tools.
+## Choose the tools that fit the question
 
-Even when the user does not explicitly mention "video", if a question is best answered by fresh, visual, or community-tested videos — **product/hardware reviews & benchmarks (e.g. GPU/phone comparisons)**, **game tier lists/loadouts/patches**, **tutorials**, **recipes**, or **live demos** — call `video_discover` proactively before falling back to generic web search.
+- `video_discover` searches YouTube, Bilibili and Douyin. Auto routes English to YouTube with Bilibili fallback, Chinese to Bilibili. Set `platform` to `youtube`, `bilibili`, `douyin`, `youtube_bilibili` or `all` on request. Use `sort="views"` or `sort="recent"`. Preview metadata, chapters and parts by URL. Use `playlist=true` for collections and `community=true` for pinned or top comments and Bilibili danmaku.
+- `video_ingest(source)` indexes a link or file. Check `overview.capabilities.transcript`. For explicit registration alone use `profile="source_only"`. Poll running jobs by `job_id` with `wait_seconds` up to 90 while reading finished videos.
+- `video_digest` gives transcript and OCR highlights with a contact sheet. Use `include_image=false` for text, `mode="overview"` for metadata, `map` for structure or `state` for index status without downloading. Counts alone cannot prove coverage.
+- `video_read` returns timestamped text. Continue from `next_start_ms` or `next.start`. If `overview.transcript_preview_truncated == false`, use the complete preview directly unless you need pictures.
+- `video_search` searches indexed speech, OCR and metadata. Try 2–8 variants in `queries`. Missing text may be unindexed or misheard.
+- `video_evidence` pairs frames with OCR and speech at `at`, `start` and `end`, or `evidence_id`.
+- `video_frames` accepts an overview `count` of 2–16. Use `sheet=true` for ranges and time lists, automatic with local paths. Set it to false for individual images. Pass a registered ID for shot candidates or dense OCR.
+- `video_perceive` reports motion, cuts, loops and capture quality. Set a range for videos over 10 minutes. Use normalized `roi="x,y,w,h"` or compare separately via `compare_video_id`.
+- `video_account` checks login and reads Bilibili folders, favorites and history or Douyin works, likes and favorites. With permission, use Bilibili `login_start` and `login_poll` or Douyin `login`.
+- `video_library` lists videos, jobs and disk use. Check `doctor`, `models_status` or `cloud_status` when needed.
+- `video_settings` manages non-secret preferences, speech models and cache. Local options include SenseVoice, Parakeet v3, Whisper Turbo, FireRedASR and custom Whisper models. Follow the consent rules below.
 
-## Tool Map (11 MCP Tools)
+## Verify the parts that matter
 
-- `video_discover`: Search YouTube, Bilibili, or Douyin (`platform="auto"` by default routes English → YouTube w/ fast fallback to Bilibili, Chinese → Bilibili; set `"youtube"`, `"bilibili"`, `"douyin"`, `"youtube_bilibili"`, or `"all"` when requested; pass `sort="views"` for most-played/popular videos or `sort="recent"` for latest uploads in **one** call), or pass `url` to preview metadata without downloading.
-- `video_ingest`: Index any YouTube/Bilibili/Douyin link or local file (`wait_seconds` up to 90; poll `job_id` if `state="running"`).
-- `video_digest`: Timestamped transcript/OCR outline and contact sheet (`mode="digest"`), metadata (`mode="overview"`), visual structure (`mode="map"`), or a small index snapshot without downloading (`mode="state"`). Counts alone do not prove coverage.
-- `video_read`: Read compact timestamped transcript lines (`start`/`end` + `next_start_ms`), or compare 2–10 videos side-by-side (`compare_video_ids`).
-- `video_search`: Full-text search across indexed transcripts, OCR, and metadata (supply 2–8 query variants in `queries` so ASR wording differences never cause false misses).
-- `video_evidence`: Fetch exact video frame(s) paired with transcript and OCR at the same timestamp (`at`, `start`/`end`, or `evidence_id`).
-- `video_frames`: Extract raw frames/crops (`mode="frames"`, always pass `sheet=true` for ranges/multi-`at`), visual shot candidates (`mode="candidates"`), or dense OCR (`mode="ocr"`).
-- `video_perceive` reports motion peaks, cuts, loops and capture quality. Set `start` and `end` for videos over 10 minutes. Use `roi="x,y,w,h"` for a normalized crop. Use `compare_video_id` separately for before/after differences.
-- `video_account`: Check Bilibili/Douyin login status, show inline Bilibili login QR (`login_start` / `login_poll`), open Douyin browser login (`login`), and read Bilibili folders/favorites/history or Douyin works/likes/favorites.
-- `video_library`: List indexed videos, check jobs, disk stats, run environment `doctor`, or inspect `models_status` / `cloud_status`.
-- `video_settings`: Manage non-secret preferences, local speech models, and cache. After explicit consent, `action="setup_local_asr"` installs local speech recognition and downloads the chosen `model` in one step. Choices are `sensevoice` (default on a fresh install, ~229 MB), `parakeet-v3`, `whisper-turbo`, `firered-asr`, or a custom Whisper model. Use `action="open_ui"` to open Settings after consent.
-
-## Standard Workflow
-
-1. **Discover / Preview** (optional): For keyword requests, call `video_discover(query, platform="auto")`. Pass `sort="views"` for popular videos or `sort="recent"` for newest uploads. Pass `url` for metadata, chapters, Bilibili parts/collections, or YouTube playlist entries without downloading. For a video URL, set `community=true` for pinned/top comments and Bilibili danmaku highlights, or `playlist=true` to expand the playlist attached to a YouTube watch URL. Comments and danmaku reflect audience reactions.
-2. **Ingest**: Call `video_ingest(source)`. Check whether captions are ready in `overview.capabilities.transcript`. Visual tools can fetch the original when needed. Use the returned job ID to check a pending video while reading any others that have finished.
-   - If only the picture at a known time in a local file matters, use
-     `video_ingest(source, profile="source_only")` and then `video_frames(video_id, at=...)`.
-     Ingest normally for dialogue, sound or a follow-up that needs a transcript.
-3. **Read Text First**:
-   - **Short-video fast path**: If `video_ingest` already returned `overview.transcript_preview_truncated == false`, the full transcript is already in `overview.transcript_preview` — answer directly without redundant `video_digest`/`video_read` calls unless you need visual frames.
-   - Other speech-focused clips (<6 min): use `video_read(video_id)` or `video_digest(video_id, include_image=false)` for a text-only digest.
-   - General / visual videos: `video_digest(video_id)` gives transcript/OCR highlights + a 3×3 contact sheet.
-   - For brief events at unknown times, use `video_frames(video_id, sampling_mode="survey", start="0", end="300")` on a relevant interval of at most six minutes. Check small details on the original frames. Sampling can miss events.
-   - For questions about first, last or repeated events, compare related questions on one timeline. Reuse earlier coverage and inspect missing ranges. Distinguish a new occurrence from a replay or another phase of the same event. Verify how each scene ends before assigning the order.
-   - Reuse supported observations. For conflicts call `video_frames` with `video_id` and `checks:[{id:"sign",at:"02:15,03:40",answers:["A","B"]}]`. For a single doubt omit answers. If matching observations are uncertain set `uncertain:true`. If unlocated, replace `at` with a short subtitle or screen text `cue`. Compare both interpretations with the returned tiles. Expand only for unresolved order or counts. State remaining uncertainty.
-   - To continue a long transcript, pass `next.start` as the next `video_read` start.
-   - Keyword lookup: `video_search(query, queries=[...])`.
-4. **Verify Pixels On Demand**: Only call `video_evidence` or `video_frames(..., sheet=True)` for timestamps where reading charts, UI, code, or actions matters.
-5. **Motion and timing.** Survey with `video_perceive` first. For fast changes and sound onsets, set `events=true` with `start` and `end` up to 8s apart. To follow a visible patch, set `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Verify `video_frames` before and after `peaks_ms` (append `ms`), optionally using `moments[].crop`. Onsets alone cannot identify a sound. Check coverage before inferring absence.
+- For brief events at unknown times, try `video_frames(video_id, sampling_mode="survey", start="0", end="300")` on a relevant interval up to six minutes. Sampling can miss events. Check fine details on original frames.
+- For order or counts, compare events on one timeline. Inspect gaps and scene endings. Distinguish replays and phases of the same event from new occurrences.
+- For conflicts, use `video_frames` with `video_id` and `checks:[{id:"sign",at:"02:15,03:40",answers:["A","B"]}]`. Omit answers for one doubt. Set `uncertain:true` for uncertain matches. Replace unknown times with a subtitle or screen text `cue`. Compare tiles and state remaining uncertainty.
+- For fast changes or sound onsets use `video_perceive` with `events=true` over at most 8 seconds. Track a visible patch with `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Check frames around `peaks_ms` (append `ms`), optionally using `moments[].crop`. Onsets alone cannot identify a sound. Check coverage before inferring absence.
 
 ## First answers
 

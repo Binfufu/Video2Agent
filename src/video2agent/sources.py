@@ -20,6 +20,7 @@ from .media import contact_sheet, download_cover, probe
 from .net import assert_public_url
 from .text import language_hint, normalize_text, parse_subtitle_file
 from .util import (
+    RunResult,
     Video2AgentError,
     ensure_dir,
     format_duration,
@@ -44,6 +45,32 @@ def _ytdlp() -> list[str]:
         return [sys.executable, "-m", "yt_dlp"]
     except Exception as e:
         raise Video2AgentError("E_YTDLP", "yt-dlp is not installed.", "pip install yt-dlp") from e
+
+
+def _bilibili_plugins(url: str, *, download: bool = False) -> list[str]:
+    # Keep these plugins outside the globally discovered yt_dlp_plugins namespace.
+    host = urlparse(url).hostname or ""
+    if os.environ.get("YTDLP_NO_PLUGINS") or not (
+        host in {"bilibili.com", "b23.tv", "www.b23.tv"} or host.endswith(".bilibili.com")
+    ):
+        return []
+    args = ["--plugin-dirs", str(Path(__file__).parent / "_yt_plugins")]
+    if download:
+        args += ["--use-postprocessor", "V2ABili:when=before_dl"]
+    return args
+
+
+def _run_media(url: str, args: list[str], timeout: float, *, download: bool = False) -> RunResult:
+    command = _ytdlp()
+    plugins = _bilibili_plugins(url, download=download)
+    result = run(command + plugins + args, timeout=timeout)
+    # Some standalone yt-dlp binaries don't load plugins. Only retry startup
+    # failures, never a failed media transfer or a platform access restriction.
+    if plugins and not result.ok and any(msg in result.stderr for msg in (
+        "KeyError: 'V2ABiliPP'", "no such option: --plugin-dirs", "no such option: --use-postprocessor",
+    )):
+        return run(command + args, timeout=timeout)
+    return result
 
 
 def _bilibili_cookies(cfg: Config) -> Path | None:
@@ -169,8 +196,8 @@ def bilibili_view_metadata(ref: dict[str, Any], cfg: Config, *, timeout: float =
 def fetch_metadata(url: str, cfg: Config, *, timeout: float = 45, lightweight: bool = False) -> dict[str, Any]:
     # With no explicit format, yt-dlp probes FFmpeg to choose its default.
     options = ["--ignore-config", "-f", _NATIVE_FORMAT] if lightweight else []
-    cmd = _ytdlp() + options + ["--dump-single-json", "--skip-download"] + _common_args(cfg, url) + [url]
-    res = run(cmd, timeout=timeout)
+    args = options + ["--dump-single-json", "--skip-download"] + _common_args(cfg, url) + [url]
+    res = _run_media(url, args, timeout)
     if not res.ok:
         detail = (res.stderr or res.stdout).strip()[-1200:]
         raise Video2AgentError("E_METADATA", f"Could not read metadata: {url}\n{detail}", "Check the URL, cookies, or platform support.")
@@ -251,7 +278,7 @@ def _is_subtitle_download_error(detail: str) -> bool:
     low = detail.lower()
     return (
         "unable to download video subtitles" in low
-        or ("429" in low and ("sub" in low or "caption" in low or "too many requests" in low))
+        or ("429" in low and ("subtitle" in low or "caption" in low))
         or "convert-subs" in low
     )
 
@@ -307,8 +334,14 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
     location = ffmpeg_location_for_ytdlp(cfg.home, auto_install=True)
     tool_args = ["--ffmpeg-location", location] if location else []
 
-    def _build_cmd(extra_sub_args: list[str], input_args: list[str]) -> list[str]:
-        return _ytdlp() + [
+    def _complete_files() -> list[Path]:
+        # The template has exactly one extension. source.f30080.mp4 can be
+        # a video-only intermediate left behind when the audio transfer failed.
+        return [p for p in sorted(out_dir.glob("source.*"))
+                if p.stem == "source" and p.suffix.lower() not in _NON_MEDIA_SUFFIXES and p.is_file()]
+
+    def _download(extra_sub_args: list[str], input_args: list[str]) -> RunResult:
+        args = [
             "-f", str(cfg.get("ytdlp_format")),
             "--merge-output-format", "mp4",
             *tool_args,
@@ -325,6 +358,7 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
             "--print", "after_move:filepath",
             "-o", template,
         ] + _common_args(cfg, url) + input_args
+        return _run_media(url, args, timeout, download=True)
 
     # The fast-path probe already extracted the formats and their signed URLs.
     # Use them directly when available; a Bilibili view response has no formats.
@@ -337,17 +371,14 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
             info = {key: value for key, value in meta.items() if key != "webpage_url"}
             infofile.write_text(json.dumps(info), encoding="utf-8")
             input_args = ["--load-info-json", str(infofile)]
-        res = run(_build_cmd(sub_args, input_args), timeout=timeout)
+        res = _download(sub_args, input_args)
         if not res.ok and sub_args:
             detail = (res.stderr or res.stdout).strip()[-1600:]
             if _is_subtitle_download_error(detail):
-                existing_media = [
-                    p for p in sorted(out_dir.glob("source.*"))
-                    if p.suffix.lower() not in _NON_MEDIA_SUFFIXES
-                ]
+                existing_media = _complete_files()
                 if existing_media:
                     return existing_media[0], meta
-                res = run(_build_cmd([], input_args), timeout=timeout)
+                res = _download([], input_args)
     if not res.ok:
         detail = (res.stderr or res.stdout).strip()[-1600:]
         raise Video2AgentError("E_DOWNLOAD", f"Download failed: {url}\n{detail}", "Check cookies/network or try a direct URL.")
@@ -357,8 +388,7 @@ def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 360
         if line.strip() and p.exists():
             candidates.append(p)
     if not candidates:
-        candidates = sorted(out_dir.glob("source.*"))
-        candidates = [p for p in candidates if p.suffix.lower() not in _NON_MEDIA_SUFFIXES]
+        candidates = _complete_files()
     if not candidates:
         raise Video2AgentError("E_DOWNLOAD", "Download finished but no media file was found.", "Check the output directory.")
     return candidates[0], meta

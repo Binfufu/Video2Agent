@@ -110,7 +110,7 @@ class BrowserPersistentProfileTests(unittest.TestCase):
     def setUp(self):
         promo = FIXTURES.parents[1] / ".promo"
         promo.mkdir(exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="browser-profile-", dir=promo)).resolve()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="browser-profile-", dir=promo))).resolve()
         self.store = self.root / "cookies" / "douyin-login.txt"
         self.profile = self.root / "browser-profiles" / "douyin"
         self.enterContext(patch.dict(os.environ, {"VIDEO2AGENT_DISABLE_PERSISTENT_PROFILE": "0"}))

@@ -348,7 +348,8 @@ def _log_tool_result(data: Any) -> None:
         pass
 
 
-_SEARCH_COMPACT_FIELDS = ("evidence_id", "video_id", "title", "timecode", "snippet", "modalities", "score")
+# A single 'at' replays just one cue. Adjacent matches need both bounds.
+_SEARCH_COMPACT_FIELDS = ("evidence_id", "video_id", "title", "timecode", "end_timecode", "snippet", "modalities", "score")
 
 
 def _compact_search(data: Any) -> Any:
@@ -758,7 +759,7 @@ def _make_parser() -> argparse.ArgumentParser:
     ow.add_argument("--tiles", action="store_true", help="Read each frame as 3x3 tiles (slow, ~5s/frame); use only when the default pass misses small text")
 
     f = cmd("frames", "Extract exact frame(s)")
-    f.add_argument("video_id")
+    f.add_argument("video_id", help="Video ID or absolute local video path. Omit times on a path for a whole-video sheet.")
     f.add_argument("--at", default=None, help="Moment(s): HH:MM:SS.mmm, bare seconds, or comma-separated list (with --sheet)")
     f.add_argument("--around", type=float, help="Compare up to 5 moments with a frame this many seconds before and after each (0.1-30)")
     f.add_argument("--checks", help="JSON list of claims to review, with id, at, optional answers pair and uncertain flag")
@@ -769,8 +770,8 @@ def _make_parser() -> argparse.ArgumentParser:
     f.add_argument("--mode", choices=["uniform", "change", "survey"], default="uniform",
                    help="Use survey with start/end (up to 6 min) to locate brief scenes in one labelled sheet.")
     f.add_argument("--count", type=int, default=1, help="Frames from a timestamp; for a start/end window, values >1 become the frame cap")
-    f.add_argument("--sheet", action="store_true",
-                   help="Tile the returned frames into one labelled image (max 16, adaptive grid)")
+    f.add_argument("--sheet", action=argparse.BooleanOptionalAction, default=None,
+                   help="Tile frames into one labelled image. Automatic for local ranges and time lists.")
     f.add_argument("--windows", type=int, default=None,
                    help="With --start/--end: split the range into N windows and return one coverage montage (2-16)")
     f.add_argument("--width", type=int, default=1280)
@@ -1378,6 +1379,46 @@ def _run_models(args: Any, cfg: Any) -> dict[str, Any]:
     raise Video2AgentError("E_MODEL_ARGS", f"未知 models 操作：{action}")
 
 
+def resolve_frame_source(cfg: Any, ref: str) -> tuple[str, bool]:
+    """Open local video paths with the normal source checks, without transcription."""
+    text = ref.strip()
+    path = Path(text)
+    if text.startswith(("//", "\\\\")):
+        raise Video2AgentError("E_PATH_DENIED", "Use a local video file, not a network path.")
+    if not path.is_absolute():
+        return resolve_video_ref(cfg, text), False
+    if path.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".ts", ".mts", ".mpeg", ".mpg"}:
+        raise Video2AgentError("E_ARGS", "Expected a video file. For another format, ingest it first.")
+    from .sources import path_allowed
+
+    if not path_allowed(path, cfg.get("allowed_roots")):
+        raise Video2AgentError("E_PATH_DENIED", "Video is outside the allowed directories.")
+    if not path.is_file():
+        raise Video2AgentError("E_NOT_FOUND", "Local video not found. Check the absolute path.")
+    # Same freshness checks as _require_media. Repeated paths must not pay
+    # for a probe and full hash on every frame request. Never fuzzy-match a BV.
+    source = path.resolve()
+    stat = source.stat()
+    with Database(cfg.db_path) as db:
+        row = db.one(
+            "SELECT id FROM videos WHERE source_kind = 'local' AND source_path = ? "
+            "AND source_size = ? AND source_mtime_ns = ? AND sha256 IS NOT NULL "
+            "AND status IN ('source_ready','ready') AND media_released_at IS NULL "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            [str(source), stat.st_size, stat.st_mtime_ns],
+        )
+    if row:
+        return str(row["id"]), True
+    data = analyze(cfg, text, profile="source_only")
+    return data["video_id"], True
+
+
+def local_sheet_default(ref: str, at: str | None, start_ms: int | None, end_ms: int | None) -> bool:
+    return Path(ref).is_absolute() and (
+        (start_ms is not None and end_ms is not None) or "," in str(at or "")
+    )
+
+
 def resolve_video_ref(cfg: Any, ref: str) -> str:
     """Map a vid_ id, a BV/av id, or a platform URL to the stored video id.
 
@@ -1590,7 +1631,7 @@ def main(argv: list[str] | None = None) -> int:
         _require_deps()
         # Accept the BV id / URL a model has in hand instead of demanding the
         # internal vid_ id first (a wasted round-trip in a real 2026-11-14 log).
-        if getattr(args, "video_id", None):
+        if getattr(args, "video_id", None) and args.command != "frames":
             args.video_id = resolve_video_ref(cfg, args.video_id)
         if isinstance(getattr(args, "video_ids", None), list) and args.video_ids:
             args.video_ids = [resolve_video_ref(cfg, v) for v in args.video_ids]
@@ -2023,6 +2064,8 @@ def main(argv: list[str] | None = None) -> int:
             remaining = 0
             if args.mode == "survey" and args.at is not None:
                 raise Video2AgentError("E_ARGS", "请分别请求扫描区间和指定时间点。")
+            if args.sheet is None:
+                args.sheet = local_sheet_default(args.video_id, args.at, start_ms, end_ms)
             checks = None
             if args.checks is not None:
                 try:
@@ -2038,7 +2081,11 @@ def main(argv: list[str] | None = None) -> int:
             max_frames = args.max
             if (start_ms is not None or end_ms is not None) and int(args.count or 1) > 1:
                 max_frames = min(16 if args.sheet else 15, int(args.count))
-            data = frames(cfg, args.video_id, at_ms=at_ms, count=args.count, width=args.width,
+            vid, local_path = resolve_frame_source(cfg, args.video_id)
+            if local_path and args.at is None and start_ms is None and end_ms is None and checks is None:
+                at_ms = None
+                args.sheet = True
+            data = frames(cfg, vid, at_ms=at_ms, count=args.count, width=args.width,
                           fmt=args.format, crop=crop, scale=args.scale, start_ms=start_ms, end_ms=end_ms,
                           fps=args.fps, max_frames=max_frames, mode=args.mode,
                           sheet=bool(args.sheet), windows=args.windows, at_list_ms=at_list_ms,

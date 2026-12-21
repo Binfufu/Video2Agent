@@ -12,7 +12,7 @@ class CloudEndpointSwitchTest(unittest.TestCase):
     """Switching endpoints must never leave the old key pointing at the new host."""
 
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-cloud-ep-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-cloud-ep-"))))
         cloud._write_config(self.cfg, {
             "provider": "custom", "base_url": "https://a.example.com/v1",
         })

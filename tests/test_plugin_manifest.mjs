@@ -2,11 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { testWorkspace } from './test_workspace.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 // Keep any state this harness can create inside the repo's .promo subtree.
-const manifestTemp = path.join(root, '.promo', 'tmp', 'vp-manifest-' + process.pid)
-fs.mkdirSync(manifestTemp, { recursive: true })
+const manifestTemp = testWorkspace(path.join(root, '.promo', 'tmp'), 'vp-manifest-')
 process.env.TEMP = manifestTemp
 process.env.TMP = manifestTemp
 process.env.TMPDIR = manifestTemp

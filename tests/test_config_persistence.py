@@ -8,7 +8,7 @@ from video2agent.config import load_config, save_config
 
 class ConfigPersistenceTest(unittest.TestCase):
     def test_corrupt_config_is_backed_up_not_lost(self):
-        home = Path(tempfile.mkdtemp(prefix="vp-config-"))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-config-")))
         (home / "config.json").write_text("{ not json", encoding="utf-8")
         cfg = load_config(home)
         backups = list(home.glob("config.json.corrupt-*"))
@@ -17,7 +17,7 @@ class ConfigPersistenceTest(unittest.TestCase):
         self.assertEqual(cfg.data, {})
 
     def test_save_is_atomic_and_readable(self):
-        home = Path(tempfile.mkdtemp(prefix="vp-config-"))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-config-")))
         cfg = load_config(home)
         self.assertEqual(cfg.get("asr_model"), "sensevoice")
         cfg.data["asr_model"] = "small"

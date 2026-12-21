@@ -16,7 +16,7 @@ def _video(path, *, size, mtime_ns, sha=None, released=None):
 
 class SourceGuardTest(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="vp-src-"))
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-src-")))
         self.file = self.dir / "video.mp4"
         self.file.write_bytes(b"abc" * 10)
         stat = self.file.stat()

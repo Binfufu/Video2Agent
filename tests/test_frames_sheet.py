@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from video2agent import pipeline
+from video2agent import cli, pipeline
 from video2agent.config import load_config
 from video2agent.db import Database
 from video2agent.util import Video2AgentError
@@ -36,6 +36,115 @@ class FramesSheetTests(unittest.TestCase):
             })
         finally:
             db.close()
+
+    def test_change_keeps_a_distinct_state_between_repeated_flashes(self):
+        def flash(_src, t, out, **_kwargs):
+            # White pulses dominate adjacent differences. The small local
+            # edit is different from both black and white frames.
+            value = 255 if t in {125, 375} else 0
+            image = Image.new("L", (320, 192), value)
+            if t == 625:
+                image.paste(255, (16, 16, 48, 48))
+            image.save(out)
+
+        with patch.object(pipeline, "extract_frame", side_effect=flash):
+            result = pipeline.frames(self.cfg, VID, start_ms=0, end_ms=875,
+                                     fps=8, max_frames=4, mode="change")
+        frames = result["images"]
+        self.assertEqual([f["t_ms"] for f in frames], [0, 125, 625, 875])
+        self.assertEqual(frames[1]["change_score"], 255)
+        self.assertTrue(0 < frames[2]["change_score"] < 10)
+        self.assertEqual(result["window"]["frame_count"], 4)
+        self.assertEqual(result["window"]["covered_end_ms"], 875)
+
+    def test_change_endpoint_does_not_take_an_interior_slot(self):
+        def last_cut(_src, t, out, **_kwargs):
+            Image.new("L", (160, 90), 255 if t == 875 else 0).save(out)
+
+        with patch.object(pipeline, "extract_frame", side_effect=last_cut):
+            result = pipeline.frames(self.cfg, VID, start_ms=0, end_ms=875,
+                                     fps=8, max_frames=4, mode="change", sheet=True)
+        times = [t["t_ms"] for t in result["sheet_tiles"]]
+        self.assertEqual(len(set(times)), 4)
+        self.assertEqual((times[0], times[-1]), (0, 875))
+        self.assertTrue(any(250 < t < 875 for t in times))
+
+    def test_change_falls_back_to_scores_on_missing_preview(self):
+        missing = Path(self.tmp.name) / "missing.jpg"
+        images = [{"path": missing} for _ in range(5)]
+        scores, previews = pipeline._change_scores(images)
+        self.assertEqual(scores, [0.0] * 5)
+        self.assertFalse(previews)
+        self.assertEqual(pipeline._change_indices([0, 1, 9, 2, 20], previews, 3), {0, 2, 4})
+        self.assertEqual(pipeline._change_indices(scores, previews, 6), set(range(5)))
+
+    def test_uniform_never_scores_changes(self):
+        with patch.object(pipeline, "extract_frame", side_effect=fake_extract), \
+                patch.object(pipeline, "_change_scores", side_effect=AssertionError):
+            result = pipeline.frames(self.cfg, VID, start_ms=0, end_ms=875,
+                                     fps=8, max_frames=4, mode="uniform")
+        self.assertEqual(result["frame_count"], 4)
+
+    def test_path_overview_spans_source_and_preserves_explicit_zero(self):
+        with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
+            view = pipeline.frames(self.cfg, VID, sheet=True)
+            self.assertEqual([w["at_ms"] for w in view["windows"]], list(range(3000, 60000, 6000)))
+            self.assertTrue(view["sheet"])
+            detail = pipeline.frames(self.cfg, VID, at_ms=0, count=1, sheet=True)
+            self.assertFalse(detail.get("windows"))
+            custom = pipeline.frames(self.cfg, VID, sheet=True, count=16)
+            self.assertEqual(len(custom["windows"]), 16)
+
+    def test_overview_reports_unavailable_candidates_only_for_unindexed_source(self):
+        with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
+            with Database(self.cfg.db_path) as db:
+                db.update_video(VID, duration_ms=7_200_000)
+            ready = pipeline.frames(self.cfg, VID, sheet=True)
+            self.assertNotIn("candidates_available", ready)
+            with Database(self.cfg.db_path) as db:
+                db.update_video(VID, status="source_ready")
+            preview = pipeline.frames(self.cfg, VID, sheet=True)
+            self.assertIs(preview.get("candidates_available"), False)
+            # Both MCP and DSH support mode. Only MCP accepts sampling_mode.
+            self.assertIn("use mode='survey'", preview["sampling_hint"])
+            self.assertEqual(preview["windows"], ready["windows"])
+            detail = pipeline.frames(self.cfg, VID, at_ms=0)
+            self.assertNotIn("candidates_available", detail)
+
+    def test_explicit_path_only_registers_source_and_checks_roots(self):
+        with patch.object(cli, "analyze", return_value={"video_id": VID}) as register:
+            self.assertEqual(cli.resolve_frame_source(self.cfg, str(self.media)), (VID, True))
+            register.assert_called_once_with(self.cfg, str(self.media), profile="source_only")
+            register.reset_mock()
+            self.assertEqual(cli.resolve_frame_source(self.cfg, VID), (VID, False))
+            with patch.object(self.cfg, "get", return_value=[str(self.media.parent / "allowed")]):
+                with self.assertRaises(Video2AgentError) as exc:
+                    cli.resolve_frame_source(self.cfg, str(self.media))
+                self.assertEqual(exc.exception.code, "E_PATH_DENIED")
+            for ref in (str(self.media.with_suffix(".txt")), "//server/public/a.mp4",
+                        str(self.media.with_name("missing.mp4"))):
+                with self.assertRaises(Video2AgentError):
+                    cli.resolve_frame_source(self.cfg, ref)
+            register.assert_not_called()
+
+    def test_repeated_path_reuses_only_current_local_source(self):
+        with Database(self.cfg.db_path) as db:
+            stat = self.media.stat()
+            db.update_video(VID, sha256="a" * 64, source_size=stat.st_size,
+                            source_mtime_ns=stat.st_mtime_ns, status="source_ready")
+        with patch.object(cli, "analyze", return_value={"video_id": "new"}) as register:
+            self.assertEqual(cli.resolve_frame_source(self.cfg, str(self.media)), (VID, True))
+            register.assert_not_called()
+            self.media.write_bytes(b"replacement")
+            self.assertEqual(cli.resolve_frame_source(self.cfg, str(self.media)), ("new", True))
+            register.assert_called_once()
+
+    def test_local_list_or_range_has_a_sheet_but_one_time_keeps_detail(self):
+        p = str(self.media)
+        self.assertTrue(cli.local_sheet_default(p, None, 0, 360000))
+        self.assertTrue(cli.local_sheet_default(p, "1,2", None, None))
+        self.assertFalse(cli.local_sheet_default(p, "0", None, None))
+        self.assertFalse(cli.local_sheet_default(VID, None, 0, 360000))
 
     def test_only_sheet_intermediates_are_downscaled(self):
         for options, expected in (({"sheet": True}, 640), ({"windows": 3}, 640),

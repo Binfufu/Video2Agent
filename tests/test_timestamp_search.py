@@ -9,7 +9,7 @@ from video2agent.pipeline import search
 
 class TimestampOnlySearchTest(unittest.TestCase):
     def test_bare_timecode_does_not_fts_match_digits(self):
-        cfg = Config(Path(tempfile.mkdtemp(prefix="vp-ts-search-")))
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-ts-search-"))))
         with Database(cfg.db_path) as db:
             db.upsert_video({
                 "id": "vid_ts", "source_kind": "local", "source_uri": "local:x",

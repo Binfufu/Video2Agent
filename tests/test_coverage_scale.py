@@ -9,7 +9,7 @@ from video2agent.visual import text_coverage_for
 
 class CoverageScaleTest(unittest.TestCase):
     def _frame(self, width, height):
-        path = Path(tempfile.mkdtemp(prefix="vp-coverage-")) / "f.jpg"
+        path = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-coverage-"))) / "f.jpg"
         im = Image.new("RGB", (width, height), "white")
         ImageDraw.Draw(im).rectangle([0, 0, width, int(height * 0.1)], fill="black")
         im.save(path, "JPEG")

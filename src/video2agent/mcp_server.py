@@ -15,8 +15,10 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -339,6 +341,26 @@ def _redact_payload(data: Any) -> Any:
     return out
 
 
+def _compact_preview(data: dict[str, Any]) -> None:
+    """Keep one ordered timestamp map when all representations agree."""
+    tiles = data.get("sheet_tiles")
+    frames = data.get("frames")
+    if not tiles or not frames or len(tiles) != len(frames):
+        return
+    for i, (tile, frame) in enumerate(zip(tiles, frames)):
+        if (not isinstance(tile, dict) or not isinstance(frame, dict)
+                or set(frame) != {"t_ms", "timecode"} or tile.get("tile") != i
+                or any(tile.get(k) != v for k, v in frame.items())):
+            return
+    del data["frames"]
+    windows = data.get("windows")
+    if (windows and len(windows) == len(tiles)
+            and all(set(t) == {"tile", "t_ms", "timecode"} and w.get("index") == i
+                    and w.get("at_ms") == t["t_ms"] for i, (w, t) in enumerate(zip(windows, tiles)))):
+        data["timestamps_ms"] = [t["t_ms"] for t in tiles]
+        del data["sheet_tiles"]
+
+
 def _attach_images(
     payload: dict[str, Any],
     *,
@@ -458,8 +480,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_ingest",
             "description": (
-                "REQUIRED first step to analyze, transcribe, summarize, or index any video URL (YouTube, youtu.be, Bilibili/B站 BV/av, Douyin/抖音) "
-                "or local video file (.mp4/.mkv/.mov/screen recording), or poll an existing job_id. Prefer this over generic web fetch/curl for videos. "
+                "Index a video URL (YouTube, youtu.be, Bilibili/B站 BV/av, Douyin/抖音) or local video for transcription, "
+                "or poll an existing job_id. For local visual questions pass the path directly to video_frames. "
                 "Waits up to wait_seconds (max 90s); pending videos return a job_id to check again."
             ),
             "inputSchema": {
@@ -468,7 +490,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "source": {"type": "string", "description": "Local file path or video URL (Bilibili, Douyin, YouTube, etc.)."},
                     "job_id": {"type": "string", "description": "Existing job_id to poll instead of starting a new ingest."},
                     "profile": {"type": "string", "enum": ["auto", "fast", "standard", "deep", "source_only"], "default": "auto",
-                                "description": "For a purely visual question at known times in a local video, use source_only then video_frames. Use auto for speech or general questions."},
+                                "description": "Use auto for speech. Use source_only to register a file without transcription."},
                     "media": {"type": "string", "enum": ["auto", "lazy", "full"], "default": "auto"},
                     "language": {"type": "string", "description": "Optional ASR language hint (e.g. zh, en)."},
                     "collection": {"type": "string", "description": "Optional collection label for grouping videos."},
@@ -583,14 +605,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_frames",
             "description": (
-                "Inspect raw pixels: mode='frames' extracts exact frames or a tiled contact sheet (set sheet=true for ranges/multi-at, up to 16 tiles); "
-                "mode='candidates' finds candidate shots for a visual question; mode='ocr' runs dense OCR over a short window."
+                "Inspect local video directly. Pass its absolute path as video_id without ingest. Omit times on a path or recent preview ID for a full-video sheet "
+                "(10 frames, or count=2–16). For detail use at. Ranges and lists use one sheet on paths and recent preview IDs. Use sheet=false for individual "
+                "images. For brief scenes use sampling_mode='survey' with start/end only (up to 360s). "
+                "mode='candidates' requires a separately indexed video ID, not a file or preview. mode='ocr' reads a short window."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "video_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["frames", "candidates", "ocr"], "default": "frames"},
+                    "video_id": {"type": "string", "description": "Existing ID, or an absolute local video path in frames mode. Registers source metadata only."},
+                    "mode": {"type": "string", "enum": ["frames", "candidates", "ocr", "survey"], "default": "frames"},
                     "at": {"type": "string", "description": "Timestamp or comma-separated timestamps."},
                     "checks": {
                         "type": "array", "minItems": 1, "maxItems": 32,
@@ -609,7 +633,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "start": {"type": "string"},
                     "end": {"type": "string"},
                     "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
-                    "sheet": {"type": "boolean", "default": False},
+                    "sheet": {"type": "boolean", "description": "Automatic for path and recent preview ID ranges and time lists. Set false for individual images."},
                     "windows": {"type": "integer", "minimum": 2, "maximum": 16},
                     "crop": {"type": "string", "description": "Normalized crop x,y,w,h (0-1)."},
                     "scale": {"type": "number", "minimum": 1.0, "maximum": 3.0, "default": 1.0},
@@ -865,6 +889,9 @@ class McpServer:
         self.cookies = cookies
         self._out_stream = out_stream
         self._write_lock = threading.Lock()
+        # Only remember IDs returned by direct reads on this connection.
+        # No paths, pictures or persistent changes to library defaults.
+        self._preview_ids: deque[str] = deque(maxlen=64)
         self._custom_handlers = dict(tool_handlers or {})
         self._enable_update_check = enable_update_check
         self._ui_handle: Any = None
@@ -1474,8 +1501,15 @@ class McpServer:
 
         cli._require_deps()
         cfg = self._load_cfg()
-        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        ref = _require_str(args, "video_id")
         mode = str(args.get("mode") or "frames")
+        if mode == "survey":
+            if args.get("sampling_mode") not in (None, "survey"):
+                raise Video2AgentError("E_ARGS", "Conflicting survey and sampling_mode settings.")
+            mode = "frames"
+            args = {**args, "sampling_mode": "survey"}
+        if mode != "frames":
+            vid = cli.resolve_video_ref(cfg, ref)
         around = args.get("around")
         checks = args.get("checks")
         if "checks" in args and (mode != "frames" or not isinstance(checks, list) or args.get("at") is not None):
@@ -1536,7 +1570,11 @@ class McpServer:
 
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
-        sheet = _bool_arg(args, "sheet", False)
+        preview_id = ref in self._preview_ids
+        default_sheet = cli.local_sheet_default(ref, args.get("at"), start_ms, end_ms)
+        if preview_id and ((start_ms is not None and end_ms is not None) or "," in str(args.get("at") or "")):
+            default_sheet = True
+        sheet = _bool_arg(args, "sheet", default_sheet)
         windows = _int_arg(args, "windows", 6, low=2, high=16) if args.get("windows") is not None else None
         count = _int_arg(args, "count", 1, low=1, high=16)
         fps = _int_arg(args, "fps", 5, low=1, high=8)
@@ -1553,42 +1591,55 @@ class McpServer:
         if checks is None and start_ms is None and end_ms is None:
             at_ms, at_list_ms, remaining = cli._frame_moments(args.get("at"), sheet=sheet, around=around)
 
+        vid, local_path = cli.resolve_frame_source(cfg, ref)
         windowed = start_ms is not None or end_ms is not None
+        if (local_path or preview_id) and args.get("at") is None and not windowed and checks is None:
+            at_ms, sheet = None, True
         max_frames = min(16 if sheet else 15, count) if windowed and count > 1 else (12 if windowed else count)
-        data = cli.frames(
-            cfg, vid,
-            at_ms=at_ms, count=count, crop=crop, scale=scale,
-            start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=12 if checks is not None else max_frames,
-            mode=sampling_mode, sheet=sheet, windows=windows, at_list_ms=at_list_ms,
-            around=around, remaining_moments=remaining, checks=checks,
-        )
-        if not data.get("ok", True):
-            err = data.get("error") or {}
-            return _tool_error(Video2AgentError(
-                str(err.get("code") or "E_FRAME"),
-                str(err.get("message") or "Frame extraction failed"),
-                err.get("remedy"),
-            ))
+        # A direct preview returns embedded images, never paths. Keep its files
+        # private until attachment, without touching shared caches or CLI output.
+        transient = (local_path or preview_id) and sampling_mode == "uniform" and checks is None
+        with (tempfile.TemporaryDirectory(dir=cfg.home, prefix="preview-") if transient
+              else contextlib.nullcontext()) as tmp:
+            data = cli.frames(
+                cfg, vid,
+                at_ms=at_ms, count=count, crop=crop, scale=scale,
+                start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=12 if checks is not None else max_frames,
+                mode=sampling_mode, sheet=sheet, windows=windows, at_list_ms=at_list_ms,
+                around=around, remaining_moments=remaining, checks=checks, preview_dir=Path(tmp) if tmp else None,
+            )
+            if not data.get("ok", True):
+                err = data.get("error") or {}
+                return _tool_error(Video2AgentError(
+                    str(err.get("code") or "E_FRAME"),
+                    str(err.get("message") or "Frame extraction failed"),
+                    err.get("remedy"),
+                ))
 
-        is_sheet = bool(data.get("sheet"))
-        total_images = len(_collect_image_paths(data, extra_keys=("sheet",)))
-        if is_sheet:
-            budget = 1
-        elif windowed and total_images > MAX_RANGE_UNSHEETED_IMAGES:
-            budget = MAX_RANGE_UNSHEETED_IMAGES
-            data.setdefault("warnings", []).append({
-                "code": "IMAGES_CAPPED",
-                "message": f"区间提取共 {total_images} 帧，已限制本次只附加前 {MAX_RANGE_UNSHEETED_IMAGES} 张；长区间请传 sheet=true 拼成 1 张图查看。",
-                "severity": "info",
-            })
-        else:
-            budget = min(15, max(1, total_images))
+            is_sheet = bool(data.get("sheet"))
+            total_images = len(_collect_image_paths(data, extra_keys=("sheet",)))
+            if is_sheet:
+                budget = 1
+            elif windowed and total_images > MAX_RANGE_UNSHEETED_IMAGES:
+                budget = MAX_RANGE_UNSHEETED_IMAGES
+                data.setdefault("warnings", []).append({
+                    "code": "IMAGES_CAPPED",
+                    "message": f"区间提取共 {total_images} 帧，已限制本次只附加前 {MAX_RANGE_UNSHEETED_IMAGES} 张；长区间请传 sheet=true 拼成 1 张图查看。",
+                    "severity": "info",
+                })
+            else:
+                budget = min(15, max(1, total_images))
 
-        clean, blocks = _attach_images(data, budget=budget, extra_keys=("sheet",))
-        if checks is not None and total_images and not blocks:
-            return _tool_error(Video2AgentError("E_FRAME", "The review image could not be attached."))
-        _maybe_attach_ocr_setup_hint(cfg, clean)
-        return _tool_ok(clean, blocks)
+            clean, blocks = _attach_images(data, budget=budget, extra_keys=("sheet",))
+            if checks is not None and total_images and not blocks:
+                return _tool_error(Video2AgentError("E_FRAME", "The review image could not be attached."))
+            _maybe_attach_ocr_setup_hint(cfg, clean)
+            if local_path and blocks and vid not in self._preview_ids:
+                self._preview_ids.append(vid)
+            if tmp and is_sheet and blocks:
+                _compact_preview(clean)
+                return _tool_ok(json.dumps(clean, ensure_ascii=False, separators=(",", ":")), blocks)
+            return _tool_ok(clean, blocks)
 
     def _tool_perceive(self, args: dict[str, Any]) -> dict[str, Any]:
         from . import cli

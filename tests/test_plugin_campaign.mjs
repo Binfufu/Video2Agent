@@ -3,10 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCampaignManager } from '../packages/dsh-video2agent/campaign.js'
+import { testWorkspace } from './test_workspace.mjs'
 
 const tempRoot = fileURLToPath(new URL('../.promo/tmp/', import.meta.url))
-fs.mkdirSync(tempRoot, { recursive: true })
-const home = fs.mkdtempSync(path.join(tempRoot, 'vp-campaign-'))
+const home = testWorkspace(tempRoot, 'vp-campaign-')
 const started = []
 const jobStates = new Map()
 let seq = 0

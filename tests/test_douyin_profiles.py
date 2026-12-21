@@ -223,7 +223,7 @@ class FakeService:
 class PromoTestBase(unittest.TestCase):
     def setUp(self):
         PROMO.mkdir(exist_ok=True)
-        self.tmp = Path(tempfile.mkdtemp(prefix="douyin-profiles-", dir=str(PROMO)))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="douyin-profiles-", dir=str(PROMO))))
         self.home = self.tmp / "home"
         self.home.mkdir()
 

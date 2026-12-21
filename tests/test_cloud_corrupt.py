@@ -11,7 +11,7 @@ class CloudCorruptConfigTest(unittest.TestCase):
     """A corrupt cloud.json must never retarget a stored key at a default endpoint."""
 
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-cloud-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-cloud-"))))
         self.path = self.cfg.home / "cloud.json"
 
     def test_status_reports_corrupt_and_not_configured(self):

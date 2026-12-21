@@ -117,7 +117,7 @@ class AnalyzeFailureStatusTest(unittest.TestCase):
             self.assertEqual(db.get_video(job["video_id"])["status"], "failed")
 
     def test_waiting_reconciles_a_worker_that_has_already_exited(self):
-        cfg = Config(Path(tempfile.mkdtemp(prefix="vp-analyze-wait-")))
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-analyze-wait-"))))
         with Database(cfg.db_path) as db:
             job_id = db.create_job("ingest", "local:x")
             db.update_job(job_id, state="running", pid=12345)
@@ -128,7 +128,7 @@ class AnalyzeFailureStatusTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_rebuild_failure_rolls_back_and_success_keeps_old_evidence(self):
-        cfg = Config(Path(tempfile.mkdtemp(prefix="vp-rebuild-")))
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-rebuild-"))))
         source = cfg.home / "sample.mp4"
         subprocess.run(
             ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
@@ -190,7 +190,7 @@ class AnalyzeFailureStatusTest(unittest.TestCase):
         self.assertEqual(replay["transcript"], original["transcript"])
 
     def test_reingest_of_released_media_checks_bytes_and_preserves_index(self):
-        cfg = Config(Path(tempfile.mkdtemp(prefix="vp-restore-media-")))
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-restore-media-"))))
         url = canonical_video_url("BV1test00001")
         video_id = stable_id("vid", url)
         fetched = cfg.home / "fetched.mp4"

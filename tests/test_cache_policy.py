@@ -11,7 +11,7 @@ class CachePolicyCorruptTest(unittest.TestCase):
     """A corrupt ui-settings.json must not apply the 7-day default policy."""
 
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-policy-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-policy-"))))
 
     def test_missing_file_uses_defaults(self):
         policy = storage.cache_policy(self.cfg)
@@ -56,7 +56,7 @@ class CachePolicyRowConfigTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-policy-row-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-policy-row-"))))
         self.row = {"cacheExpire": False, "cacheDays": 30,
                     "cacheLimitEnabled": True, "cacheLimitGb": 5}
 

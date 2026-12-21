@@ -244,7 +244,7 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
                          *, width: int | None = 1280, fmt: str = "jpg",
                          prefix: str = "batch", home: Path | None = None,
                          check_cancel: Callable[[], None] | None = None,
-                         video_stream_index: int | None = None) -> dict[int, Path]:
+                         video_stream_index: int | None = None, preview: bool = False) -> dict[int, Path]:
     """Extract several frames in one ffmpeg process, exactly like `extract_frame`.
 
     Nearby frames can share a decoder after one seek. Each output still
@@ -268,16 +268,26 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
             anchors.append(t)
         groups.append(len(anchors) - 1)
     modes = (True, False) if len(anchors) < len(times) else (False,)
-    for shared in modes:
-        seeks = [max(0, t - 2000) for t in (anchors if shared else times)]
+    # For a sparse preview, accurate input seeks already discard preroll.
+    # Keep the conservative pass for clustered, full-size and failed seeks.
+    quick = preview and len(anchors) == len(times) and width and width > 0 and times[0] >= 0
+    for shared, preroll in ([(False, 0)] if quick else []) + [(m, 2000) for m in modes]:
+        seeks = [max(0, t - preroll) for t in (anchors if shared else times)]
         cmd = base.copy()
+        if not preroll:
+            cmd += ["-filter_threads", "1"]
         for seek in seeks:
             cmd += ["-ss", f"{seek / 1000:.3f}", "-threads", "1", "-i", str(video_path)]
         for index, (t, out_path) in enumerate(zip(times, files)):
             input_index = groups[index] if shared else index
-            cmd += ["-ss", f"{(t - seeks[input_index]) / 1000:.3f}"]
+            offset_ms = t - seeks[input_index]
+            cmd += ["-ss", f"{offset_ms / 1000:.3f}"]
             if width and width > 0:
-                cmd += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]
+                # The output seek happens after the filter chain. Drop most
+                # preroll before scaling, without changing presentation times
+                # or the final exact seek. Keep a margin for rounding.
+                trim = f"trim=start={(offset_ms - 250) / 1000:.3f}," if offset_ms >= 500 else ""
+                cmd += ["-vf", f"{trim}scale=w='min(iw,{int(width)})':h=-2"]
             stream = "v:0" if video_stream_index is None else str(video_stream_index)
             cmd += ["-map", f"{input_index}:{stream}", "-frames:v", "1", "-an"]
             if fmt.lower() in ("jpg", "jpeg"):

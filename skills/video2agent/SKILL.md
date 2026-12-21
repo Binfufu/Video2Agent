@@ -1,22 +1,17 @@
 ---
 name: video2agent
 description: >-
-  Video search and understanding for local files, screen recordings, and
-  platform links. Use proactively when a question is best answered by fresh,
-  visual, or community-tested video — game season/patch tier lists, loadouts,
-  product reviews, recipes, travel, breaking topics — as well as frontend/UI QA
-  from a recording, tutorials and how-to, and work/study/life where video is
-  richer than text. Also when the user asks what happens in a video, where a
-  table/chart/code appears, wants a timestamped transcript or exact frames, or
-  the Bilibili favorites/history/folders (writes only after explicit
-  confirmation).
+  Find and inspect videos, local files and screen recordings. Use for video
+  links, visual tutorials, reviews, game builds, UI QA, transcripts, timestamps,
+  exact frames and Bilibili favorites/history/folders (writes need consent).
 ---
 
 # Video2Agent
 
-Answer from the video: transcript, on-screen text, structure, exact frames. The
-model does the reasoning; this tool finds the moment when the answer depends on
-seeing it.
+For local video, pass the absolute path as `video_id` to `frames`. Use `at` for
+a known moment or omit times for a 10-frame overview. Reuse the returned ID.
+Narrow with `start/end` and `windows`, raise `fps` for brief motion or crop for
+small text. Stop when supported. For dialogue use `ingest` and `read`.
 
 ## When video is the better source
 

@@ -17,6 +17,7 @@ import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from video2agent.ingest_jobs import try_claim
 from video2agent.util import pid_alive
@@ -35,6 +36,84 @@ def poll(read, predicate, timeout=30):
     raise AssertionError("Timed out waiting for state")
 
 
+def cleanup_workspace(workspace):
+    # A detached ingest worker can still hold its log briefly after reporting completion.
+    for attempt in range(11):
+        try:
+            workspace.cleanup()
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or attempt == 10:
+                raise
+            time.sleep(min(0.05 * 2**attempt, 0.5))
+
+
+class WorkspaceCleanupTests(unittest.TestCase):
+    def test_commands_cannot_consume_pending_mcp_input(self):
+        # Put a complete request in the parent's pipe before the helper starts.
+        # An interactive subprocess would otherwise be able to steal its first byte.
+        script = """
+import sys
+from video2agent.util import run
+
+for cancel in (None, lambda: None):
+    result = run([sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read(1)))"],
+                 timeout=10, check=True, check_cancel=cancel)
+    print(result.stdout.strip())
+print(sys.stdin.readline().strip())
+"""
+        packet = '{"jsonrpc":"2.0","method":"ping","id":42}'
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], input=packet + "\n", text=True,
+            capture_output=True, check=True, timeout=30,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        )
+        self.assertEqual(result.stdout.splitlines(), ["0", "0", packet])
+
+    def test_cleanup_retries_only_transient_file_sharing_errors(self):
+        busy = PermissionError("file in use")
+        busy.winerror = 32
+        with patch("time.sleep") as wait, patch("tempfile.TemporaryDirectory") as workspace:
+            workspace.cleanup.side_effect = [busy, None]
+            cleanup_workspace(workspace)
+            wait.assert_called_once()
+            workspace.cleanup.side_effect = PermissionError("access denied")
+            with self.assertRaisesRegex(PermissionError, "access denied"):
+                cleanup_workspace(workspace)
+            wait.assert_called_once()
+            workspace.cleanup.side_effect = busy
+            with self.assertRaisesRegex(PermissionError, "file in use"):
+                cleanup_workspace(workspace)
+            self.assertEqual(wait.call_count, 11)
+
+    def test_workspace_cleanup_after_setup_error_failure_and_skip(self):
+        class Probe(SubprocessE2E):
+            def setUp(self):
+                super().setUp()
+                (self.home / "fixture").touch()
+                self.addCleanup(lambda: self.assertTrue(self.home.is_dir()))
+                if self.phase == "setup":
+                    raise RuntimeError("simulated setup failure")
+
+            def runTest(self):
+                if self.phase == "skip":
+                    self.skipTest("simulated skip")
+                if self.phase == "failure":
+                    self.fail("simulated test failure")
+
+        with patch.dict(os.environ, FFMPEG_BIN="stub", FFPROBE_BIN="stub"):
+            for phase in ("setup", "failure", "skip", "success"):
+                with self.subTest(phase=phase):
+                    case = Probe()
+                    case.phase = phase
+                    result = unittest.TestResult()
+                    case.run(result)
+                    self.assertEqual(len(result.errors), int(phase == "setup"))
+                    self.assertEqual(len(result.failures), int(phase == "failure"))
+                    self.assertEqual(len(result.skipped), int(phase == "skip"))
+                    self.assertFalse(case.work.exists())
+
+
 class SubprocessE2E(unittest.TestCase):
     def setUp(self):
         tools = {}
@@ -44,7 +123,10 @@ class SubprocessE2E(unittest.TestCase):
                 self.skipTest(f"{command} is required for real media fixtures")
         promo = ROOT / ".promo"
         promo.mkdir(exist_ok=True)
-        self.work = Path(tempfile.mkdtemp(prefix="subprocess-e2e-", dir=promo))
+        # Register first so subprocess and server cleanups run before the files go away.
+        workspace = tempfile.TemporaryDirectory(prefix="subprocess-e2e-", dir=promo)
+        self.addCleanup(cleanup_workspace, workspace)
+        self.work = Path(workspace.name)
         self.home = self.work / "engine"
         self.home.mkdir()
         self.env = {

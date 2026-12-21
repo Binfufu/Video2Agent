@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { testWorkspace } from './test_workspace.mjs'
 
 const oldHome = process.env.VIDEO2AGENT_HOME
 const oldBin = process.env.VIDEO2AGENT_BIN
@@ -15,9 +16,8 @@ const root = path.resolve(here, '..')
 // Keep every artifact this harness can create inside the repo's .promo subtree.
 // Tests must never touch the live Video2Agent home, a real pip environment, or
 // the host's default temp directory.
-const tempRoot = path.join(process.env.V2A_TEST_TEMP_ROOT || path.join(root, '.promo', 'tmp'),
-  'vp-host-settings-' + process.pid + '-' + Date.now())
-fs.mkdirSync(tempRoot, { recursive: true })
+const tempRoot = testWorkspace(process.env.V2A_TEST_TEMP_ROOT || path.join(root, '.promo', 'tmp'),
+  'vp-host-settings-')
 const home = path.join(tempRoot, 'home')
 fs.mkdirSync(home, { recursive: true })
 process.env.TEMP = tempRoot
@@ -154,6 +154,11 @@ const routingSection = sections.find((section) => section.name === 'video2agent:
 assert.ok(routingSection, 'routing prompt section missing')
 assert.match(routingSection.text(), /Skip unrelated requests/, 'unrelated queries must not require video search')
 assert.doesNotMatch(routingSection.text(), /Before you run a web search/)
+assert.match(routingSection.text(), /creator posts.*even after web search or without a link/)
+assert.match(routingSection.text(), /Account or library access only on request/)
+assert.match(routingSection.text(), /creator alone with UID or space URL.*names search by query first/)
+assert.match(registeredTool.description, /replays and original clips/)
+assert.match(registeredTool.description, /Skip live feeds/)
 assert.deepEqual(__test.commandArgs({ command: 'outline', detail: 'state', video_id: 'vid_test' }), ['overview', 'vid_test', '--state', '--json'])
 assert.match(routingSection.text(), /with a concrete query/, 'single-query rule missing')
 assert.match(routingSection.text(), /different search term/, 'search-again rule missing')
@@ -227,6 +232,14 @@ assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: 'vid_1', at: 
   ['frames', 'vid_1', '--at', '6.5s,167.4s', '--count', '1', '--sheet', '--json'],
   'frames must pass comma-separated at timestamps with --sheet cleanly')
 const eventArgs = { command: 'frames', video_id: 'vid_1', at: '6.5s,167.4s', around: 0.5 }
+const localFrameSource = path.resolve(here, 'local recording.mp4')
+const localRange = { command: 'frames', video_id: localFrameSource, start: '13:00', end: '19:00', count: 16 }
+assert.ok(__test.commandArgs(localRange).includes('--sheet'))
+assert.ok(__test.commandArgs({ ...localRange, sheet: false }).includes('--no-sheet'))
+assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: localFrameSource }),
+  ['frames', localFrameSource, '--count', '10', '--sheet', '--json'])
+assert.equal(__test.commandArgs({ command: 'frames', video_id: 'vid_1' }), null)
+assert.equal(__test.commandArgs({ command: 'frames', video_id: '//server/file.mp4' }), null)
 const reviewArgs = { command: 'frames', video_id: 'vid_1', checks: [{ at: '0:10,0:20', answers: ['红', '蓝'] }] }
 assert.deepEqual(__test.commandArgs(reviewArgs), ['frames', 'vid_1', '--checks', JSON.stringify(reviewArgs.checks), '--json'])
 for (const invalid of [{ command: 'ingest' }, { at: '0' }, { around: 1 }, { start: 0 }, { view: 'ocr' },
@@ -2448,6 +2461,11 @@ assert.equal(failedStatus.phase, 'error', 'a failed start must leave a visible s
     assert.equal(fs.existsSync(__test.discoveryStatusPath('sess-list')), false)
     assert.equal(JSON.parse(fs.readFileSync(__test.discoveryLastPath('sess-list'), 'utf8')).candidates[0].video_id, 'BV1fake00001')
     assert.equal(found.ok, true, 'a find call must succeed: ' + String(found.text).slice(0, 300))
+    const discovery = JSON.parse(found.text)
+    assert.equal(discovery.next_step.command, 'ingest')
+    assert.match(discovery.next_step.why, /Titles are leads.*Stop for listings.*passage or frames/)
+    assert.match(discovery.next_step.rule, /source set to the original URL.*read or frames.*returned video_id/)
+    assert.ok(discovery.next_step.rule.includes(`default_selected (up to ${discovery.process_limit})`))
     const last = JSON.parse(fs.readFileSync(__test.discoveryLastPath('sess-find'), 'utf8'))
     assert.equal(last.candidates[0].video_id, 'BV1fake00001', 'find must persist its candidates for the shortlist')
     const curating = JSON.parse(fs.readFileSync(__test.discoveryStatusPath('sess-find'), 'utf8'))
@@ -3200,7 +3218,6 @@ assert.equal(failedCampaignFiles.some((c) => c.status === 'failed'), true, 'an E
 }
 
 console.log('host settings ok: GET, POST, retired knobs, structured spawn error, error envelope render, CLI error passthrough, wait_ms, Config schema, write guards, origin, arg clamping, settings precedence, frame route, host-start shortlist, status route')
-fs.rmSync(home, { recursive: true, force: true })
 if (oldHome === undefined) delete process.env.VIDEO2AGENT_HOME
 else process.env.VIDEO2AGENT_HOME = oldHome
 if (oldBin === undefined) delete process.env.VIDEO2AGENT_BIN

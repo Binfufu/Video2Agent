@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from .config import ASR_SETTINGS_HINT, Config
+from .cue_search import concept_spans, phrase_spans
 from .db import Database, has_local_media, media_lock_path, media_state
 from .errors import OcrFailed
 from .ingest_jobs import check_canceled, wait_for_claim
@@ -2754,7 +2755,8 @@ def _literal_all(text: str, terms: list[str]) -> bool:
 
 def _literal_hits(db: Database, video_ids: list[str], query: str, limit: int,
                   *, start_ms: int | None = None, end_ms: int | None = None,
-                  modalities: set[str] | None = None, transcript_sources: list[str] | None = None) -> list[dict[str, Any]]:
+                  modalities: set[str] | None = None, transcript_sources: list[str] | None = None,
+                  visual_types: list[str] | None = None) -> list[dict[str, Any]]:
     """Last-resort literal match for queries FTS cannot tokenise.
 
     Covers single CJK characters ("秩", "表") and space-separated shorthand
@@ -2768,21 +2770,23 @@ def _literal_hits(db: Database, video_ids: list[str], query: str, limit: int,
     out: list[dict[str, Any]] = []
     for vid in video_ids:
         for seg in _search_transcripts(db, vid, start_ms, end_ms, 3000, modalities, transcript_sources):
-            if _literal_all(seg.get("text") or "", terms):
+            if _literal_all(seg.get("text") or "", terms) and _matches_visual(
+                    db, vid, seg["start_ms"], seg["end_ms"], visual_types):
                 row = _exact_result(db, seg, query, "segment")
                 row.update({"score": score, "why": "逐词回退匹配：按字面包含（FTS 没有对应词元）"})
                 out.append(row)
         if modalities is not None and "ocr" not in modalities:
             continue
         for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=1500):
-            if _literal_all(tr.get("text") or "", terms):
+            if _literal_all(tr.get("text") or "", terms) and _matches_visual(
+                    db, vid, tr["start_ms"], tr["end_ms"], visual_types):
                 row = _exact_result(db, tr, query, "ocr")
                 row.update({"score": score, "why": "逐词回退匹配：按字面包含（FTS 没有对应词元）"})
                 out.append(row)
     # Titles are the last resort, and only when the text did not match at all: adding
     # them unconditionally let 5 title hits (score .95) crowd out the real line.
     out = _filter_modalities(out, modalities, transcript_sources)
-    if not out and (modalities is None or "video" in modalities):
+    if not out and not visual_types and (modalities is None or "video" in modalities):
         for vid in video_ids[:2]:
             video = db.get_video(vid) or {}
             title = str(video.get("title") or "")
@@ -3016,7 +3020,7 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                 warnings.append(cap_notice)
             literal = _literal_hits(
                 db, targets, raw_content, max(limit, 1), start_ms=start_ms, end_ms=end_ms,
-                modalities=branches, transcript_sources=transcript_sources,
+                modalities=branches, transcript_sources=transcript_sources, visual_types=visual_types,
             )
             if start_ms is not None:
                 literal = [r for r in literal if r["end_ms"] >= start_ms]
@@ -3045,7 +3049,8 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
         if at_ms is not None:
             anchored: list[dict[str, Any]] = []
             for vid in targets:
-                anchored.extend(_timestamp_result(db, vid, at_ms, query, branches, transcript_sources))
+                anchored.extend(r for r in _timestamp_result(db, vid, at_ms, query, branches, transcript_sources)
+                                if _matches_visual(db, vid, r["start_ms"], r["end_ms"], visual_types))
             if anchored:
                 results.extend(anchored)
             else:
@@ -3070,13 +3075,17 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                 return bool(pattern.search(hay)) if pattern else needle in hay
             for vid in targets:
                 for seg in _search_transcripts(db, vid, start_ms, end_ms, 3000, branches, transcript_sources):
-                    if _hit(seg.get("text") or ""):
+                    if _hit(seg.get("text") or "") and _matches_visual(
+                            db, vid, seg["start_ms"], seg["end_ms"], visual_types):
                         results.append(_exact_result(db, seg, query, "segment"))
                 if branches is not None and "ocr" not in branches:
                     continue
                 for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=1500):
-                    if _hit(tr.get("text") or ""):
+                    if _hit(tr.get("text") or "") and _matches_visual(
+                            db, vid, tr["start_ms"], tr["end_ms"], visual_types):
                         results.append(_exact_result(db, tr, query, "ocr"))
+        if visual_types:
+            wanted = [label for label in wanted if label in visual_types]
         if wanted and targets and (branches is None or "visual" in branches):
             checked_individually = True
             for vid in targets:
@@ -3085,17 +3094,35 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
         if match:
             # A fixed pool: the page size must never change the ranking (it did).
             pool = 200
+            # All cues from the same lecture share the title. Avoid rereading
+            # and parsing the full video metadata for each of up to 200 hits.
+            titles: dict[str, str | None] = {}
             # Filter for readiness and time in SQL, before the ranking limit.
             for vid in (video_ids or [None]):
                 if branches is None or "transcript" in branches:
-                    for r in db.search_segments(match, vid, limit=pool, ready_only=not caption_pending,
-                                                start_ms=start_ms, end_ms=end_ms, sources=transcript_sources):
-                        results.append(_segment_result(db, r, content_query, "transcript", visual_types, wanted, units, aliases))
+                    rows = db.search_segments(match, vid, limit=pool, ready_only=not caption_pending,
+                                              start_ms=start_ms, end_ms=end_ms, sources=transcript_sources)
+                    covered = set()
+                    if at_ms is None and not caption_pending:
+                        phrases = phrase_spans(db, rows, content_query, start_ms, end_ms)
+                        for span, ids in phrases or concept_spans(db, rows, content_query):
+                            hit = _segment_result(db, span, content_query, "transcript", visual_types,
+                                                  wanted, units, aliases, titles=titles)
+                            if hit and (not phrases or content_query in hit["matched_terms"]):
+                                track = "字幕" if hit["source"] == "caption" else "转写"
+                                hit["why"] = f"相邻{track}连续命中完整短语" if phrases else f"多个关键词分布在相邻{track}中"
+                                hit["end_timecode"] = format_timecode(hit["end_ms"])
+                                results.append(hit)
+                                covered.update(ids)
+                    for r in rows:
+                        if r["id"] not in covered:
+                            results.append(_segment_result(db, r, content_query, "transcript", visual_types,
+                                                           wanted, units, aliases, titles=titles))
                 if branches is None or "ocr" in branches:
                     for r in db.search_ocr(match, vid, limit=pool, ready_only=True,
                                            start_ms=start_ms, end_ms=end_ms):
                         results.append(_ocr_result(db, r, content_query, visual_types, wanted, units, aliases))
-        if match and targets and (branches is None or "video" in branches):
+        if match and targets and not visual_types and (branches is None or "video" in branches):
             meta_cap = min(10, max(1, limit // 3))
             for row in db.search_videos(match, limit=meta_cap * 4,
                                         video_ids=video_ids or None, ready_only=True):
@@ -3121,7 +3148,7 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                     break
                 for seg in _search_transcripts(db, vid, start_ms, end_ms, 800, branches, transcript_sources):
                     score = _fuzzy_score(content_query, seg.get("text") or "")
-                    if score >= 0.42:
+                    if score >= 0.42 and _matches_visual(db, vid, seg["start_ms"], seg["end_ms"], visual_types):
                         results.append(_fuzzy_segment_result(db, seg, content_query, score, "transcript"))
                         if len(results) >= budget:
                             break
@@ -3129,7 +3156,7 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
                     continue
                 for tr in db.get_ocr_tracks(vid, start_ms, end_ms, limit=400):
                     score = _fuzzy_score(content_query, tr.get("text") or "")
-                    if score >= 0.42:
+                    if score >= 0.42 and _matches_visual(db, vid, tr["start_ms"], tr["end_ms"], visual_types):
                         results.append(_fuzzy_ocr_result(db, tr, content_query, score))
                         if len(results) >= budget:
                             break
@@ -3164,7 +3191,7 @@ def search(cfg: Config, query: str, *, video_id: str | None = None, collection: 
             # Single CJK char ("秩"/"表") or short shorthand ("Q K V"): the
             # index has no 1-char token, so fall back to a literal all-terms match.
             literal = _literal_hits(db, targets, raw_content, limit, start_ms=start_ms, end_ms=end_ms,
-                                    modalities=branches, transcript_sources=transcript_sources)
+                                    modalities=branches, transcript_sources=transcript_sources, visual_types=visual_types)
             if literal:
                 results = literal
                 warnings.append({"code": "LITERAL_FALLBACK",
@@ -3574,10 +3601,12 @@ def _matches_visual(db: Database, video_id: str, start_ms: int, end_ms: int, vis
 def _segment_result(db: Database, r: dict[str, Any], query: str, modality: str,
                     visual_types: list[str] | None, wanted: list[str] | None = None,
                     units: list[str] | None = None,
-                    aliases: list[str] | None = None) -> dict[str, Any] | None:
+                    aliases: list[str] | None = None, *, titles: dict[str, str | None]) -> dict[str, Any] | None:
     if not _matches_visual(db, r["video_id"], r["start_ms"], r["end_ms"], visual_types):
         return None
-    video = db.get_video(r["video_id"]) or {}
+    if r["video_id"] not in titles:
+        titles[r["video_id"]] = (db.get_video(r["video_id"]) or {}).get("title")
+    title = titles[r["video_id"]]
     text = r.get("text") or ""
     matched = _matched_terms(text, query, aliases)
     score = _score_from_rank(r.get("rank"))
@@ -3599,7 +3628,7 @@ def _segment_result(db: Database, r: dict[str, Any], query: str, modality: str,
     return {
         "evidence_id": eid,
         "video_id": r["video_id"],
-        "title": video.get("title"),
+        "title": title,
         "start_ms": int(r["start_ms"]),
         "end_ms": int(r["end_ms"]),
         "timecode": format_timecode(r["start_ms"]),
@@ -3611,7 +3640,7 @@ def _segment_result(db: Database, r: dict[str, Any], query: str, modality: str,
         "visual_types": labels,
         "matched_terms": matched,
         "why": _hit_why(modality, query, matched, why_extra),
-        "citation": f"《{video.get('title')}》 {format_timecode(r['start_ms'])}",
+        "citation": f"《{title}》 {format_timecode(r['start_ms'])}",
     }
 
 
@@ -5111,23 +5140,61 @@ def _dense_times(start_ms: int, end_ms: int, fps: int, max_frames: int,
     return times[:cap], warnings, end
 
 
-def _change_scores(images: list[dict[str, Any]]) -> list[float]:
-    """Mean absolute grayscale difference from the previous frame."""
+def _change_indices(scores: list[float], previews: list[Any], limit: int) -> set[int]:
+    """Keep context and the strongest transition, then cover distinct states."""
+    from PIL import ImageChops, ImageStat
+
+    n = len(scores)
+    if n <= limit:
+        return set(range(n))
+    if limit < 3:
+        return set([0, n - 1][:max(0, limit)])
+    inner = range(1, n - 1)
+    if len(previews) != n:
+        ranked = sorted(inner, key=scores.__getitem__, reverse=True)
+        return {0, n - 1, *ranked[:limit - 2]}
+
+    # Neither endpoint should consume an interior slot. Keep the strongest
+    # onset even if the new state resembles one of the endpoints.
+    keep = [0, n - 1, max(inner, key=scores.__getitem__)]
+    nearest = dict.fromkeys(inner, math.inf)
+    pending = keep.copy()
+    while len(keep) < limit:
+        # Compare only against newly kept frames. Temporal separation breaks
+        # up runs of nearly identical images without using question text.
+        for j in pending:
+            nearest.pop(j, None)
+            for i in nearest:
+                diff = ImageChops.difference(previews[i], previews[j])
+                delta = ImageStat.Stat(diff).mean[0]
+                distance = math.log1p(delta) + 0.3 * math.log1p(abs(i - j))
+                nearest[i] = min(nearest[i], distance)
+        next_index = max(nearest, key=nearest.__getitem__)
+        keep.append(next_index)
+        pending = [next_index]
+    return set(keep)
+
+
+def _change_scores(images: list[dict[str, Any]]) -> tuple[list[float], list[Any]]:
+    """Return adjacent change scores and small previews from a single decode."""
     from PIL import ImageChops, ImageStat
     scores: list[float] = []
+    previews = []
     prev = None
     for item in images:
         try:
             with Image.open(str(item["path"])) as img:
                 gray = img.convert("L")
+                preview = gray.resize((160, 96), Image.Resampling.BILINEAR)
                 if prev is None:
                     scores.append(0.0)
                 else:
                     scores.append(round(ImageStat.Stat(ImageChops.difference(prev, gray)).mean[0], 2))
-                prev = gray.copy()
+                prev = gray
+                previews.append(preview)
         except Exception:
             scores.append(0.0)
-    return scores
+    return scores, previews
 
 
 WINDOWS_MAX = 16
@@ -5169,7 +5236,8 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
            fps: int = 5, max_frames: int = 12, mode: str = "uniform",
            sheet: bool = False, windows: int | None = None,
            at_list_ms: list[int] | None = None, around: float | None = None,
-           remaining_moments: int = 0, checks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+           remaining_moments: int = 0, checks: list[dict[str, Any]] | None = None,
+           preview_dir: Path | None = None) -> dict[str, Any]:
     if checks is not None:
         from . import review
 
@@ -5204,6 +5272,8 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
     if mode == "survey" and (start_ms is None or end_ms is None or start_ms < 0 or end_ms <= start_ms
                              or crop or at_list_ms or at_ms is not None or windows is not None):
         raise Video2AgentError("E_ARGS", "请单独指定扫描的起止时间，不要同时请求裁剪、时间点或分窗。")
+    overview_sheet = (sheet and mode == "uniform" and at_ms is None and not at_list_ms
+                      and start_ms is None and end_ms is None and windows is None)
     if windows is not None and (start_ms is None or end_ms is None):
         raise Video2AgentError(
             "E_ARGS",
@@ -5217,6 +5287,11 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
         if not video:
             raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}", "Run video2agent list.")
         _require_media(video)
+        if overview_sheet:
+            start_ms, end_ms = 0, _media_end(video)
+            if end_ms <= 0:
+                raise Video2AgentError("E_ARGS", "Duration unavailable. Specify a time with at.")
+            windows = count if count > 1 else 10
         if mode == "survey":
             fitted = _fit_request_times(video, start_ms=start_ms, end_ms=end_ms)
             left, right = int(fitted["start_ms"]), int(fitted["end_ms"])
@@ -5327,7 +5402,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             times = [int(at_ms) + i * 1000 for i in range(max(1, min(count, 8)))]
             dense_warnings = []
         media_end = _media_end(video)
-        out_dir = ensure_dir(cfg.derived_dir / video_id / "frames")
+        out_dir = ensure_dir(preview_dir or cfg.derived_dir / video_id / "frames")
         warnings.extend(dense_warnings)
         images = []
         # 200ms of headroom: a seek at (end-1) fails on some containers, which made
@@ -5364,7 +5439,8 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             batch = extract_frames_batch(
                 video["source_path"], planned, out_dir,
                 width=0 if crop else batch_width, fmt=fmt,
-                prefix=batch_prefix, home=cfg.home)
+                prefix=batch_prefix, home=cfg.home,
+                **({"preview": True} if preview_dir and windows is not None else {}))
         for i, t in enumerate(times):
             # A window or `--count 8` can walk past the last addressable frame.
             # Clamp it and drop duplicates instead of returning the same frame twice.
@@ -5429,15 +5505,11 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                     "images": images,
                 }
     if dense_meta.get("mode") == "change" and len(images) > 2:
-        scores = _change_scores(images)
+        scores, previews = _change_scores(images)
         for item, score in zip(images, scores):
             item["change_score"] = score
         keep_n = max(1, min(DENSE_FRAME_MAX, int(max_frames or 12)))
-        # Keep the strongest change points plus the endpoints for context.
-        ranked = sorted(range(len(images)), key=lambda i: scores[i], reverse=True)
-        keep = set(ranked[:max(1, keep_n - 2)])
-        keep.add(0)
-        keep.add(len(images) - 1)
+        keep = _change_indices(scores, previews, keep_n)
         selected = [item for i, item in enumerate(images) if i in keep][:keep_n]
         selected.sort(key=lambda item: int(item["t_ms"]))
         for item in images:
@@ -5492,7 +5564,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
         key = stable_id("v", video.get("sha256"), [tile["t_ms"] for tile in tiles], crop, scale, width, fmt,
                         "detail" if media_end >= LONG_VIDEO_MS else "standard")
         path, meta = _montage(cfg, video_id, tiles, filename=f"{prefix}_{key}.jpg",
-                              detail=media_end >= LONG_VIDEO_MS)
+                              output_dir=preview_dir, detail=media_end >= LONG_VIDEO_MS)
         if path:
             for item in meta:
                 if item.get("t_ms") in speech:
@@ -5512,6 +5584,9 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                   "t_ms": int(im["t_ms"])} for im in images]
         sheet_path, sheet_tiles = render_sheet(tiles, "coverage_sheet")
         result.update({"windows": windows_meta, **coverage, "frame_count": len(images)})
+        if overview_sheet and video.get("status") == "source_ready":
+            # This video ID supports visual review but has no searchable index yet.
+            result["candidates_available"] = False
         # covered_ms describes the requested windows, not continuous viewing.
         # Use actual returned frames so a failed decode cannot hide a gap.
         if media_end >= LONG_VIDEO_MS and tiles:
@@ -5521,7 +5596,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 result["largest_sample_gap_ms"] = gap
                 result["sampling_hint"] = (
                     "Brief events may fall between samples. If the target is missing, "
-                    "use survey on the relevant interval (start/end only, up to 360 seconds)."
+                    "use mode='survey' with start/end only (up to 360 seconds)."
                 )
         if sheet_path:
             result.update({

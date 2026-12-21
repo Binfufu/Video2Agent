@@ -25,7 +25,8 @@ const settings = path.join(home, 'tools', 'ffmpeg.json')
 const cli = {python:process.env.VIDEO2AGENT_PYTHON, prefix:[], source:'detected'}
 if (!fs.existsSync(settings)) fs.writeFileSync(settings,JSON.stringify({cli}),{flag:'wx'})
 assert.deepEqual(JSON.parse(fs.readFileSync(settings)).cli,cli)
-const dir=fs.mkdtempSync(path.join(process.cwd(),'smoke-'))
+const {testWorkspace}=await import(pathToFileURL(path.join(root,'tests','test_workspace.mjs')).href)
+const dir=testWorkspace(process.cwd(),'smoke-')
 const plugin=process.env.V2A_CANDIDATE_PLUGIN
   ? fs.realpathSync(process.env.V2A_CANDIDATE_PLUGIN)
   : path.join(root,'packages/dsh-video2agent')

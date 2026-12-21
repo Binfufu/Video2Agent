@@ -21,7 +21,7 @@ def _row(vid, status="ready", updated="2026-01-02T00:00:00+00:00"):
 
 class ReleaseMediaTest(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config(Path(tempfile.mkdtemp(prefix="vp-release-")))
+        self.cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-release-"))))
         self.db = Database(self.cfg.db_path)
         self.db.upsert_video(_row("vid_ready"))
         (self.cfg.media_dir / "vid_ready").mkdir(parents=True)
@@ -96,7 +96,7 @@ class ReleaseMediaTest(unittest.TestCase):
         self.assertIsNone(row.get("media_released_at"), "a partial release must be retried, not marked done")
 
     def test_a_local_source_is_never_deleted(self):
-        local = Path(tempfile.mkdtemp(prefix="vp-local-")) / "mine.mp4"
+        local = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-local-"))) / "mine.mp4"
         local.write_bytes(b"z" * 10)
         self.db.update_video("vid_ready", source_kind="local", source_path=str(local))
         result = storage.release_media(self.cfg, self.db, "vid_ready")

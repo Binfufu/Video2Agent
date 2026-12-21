@@ -26,18 +26,30 @@
 
 Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compare tutorials, follow a lecture or trace a change in a screen recording. Connect through MCP or the native DSH plugin.
 
-> **New in 0.8.0 · From one Bilibili profile to five videos worth watching**
+> **New in 0.8.2 · Find the moment a demo goes wrong**
 >
-> “Here’s a creator I follow. Find their five most watched job-hunting videos from the past year. Compare the first 30 seconds of each. Which opening works best, and why? Link to the originals.”
+> “The chart goes blank halfway through this recording. Show me the last click before it disappears and the first frame where the data comes back.”
 >
-> Give your agent a profile URL or UID to filter uploads by title, date and views. In one signed-in test, Video2Agent listed all **308 public uploads in 14.6 seconds** with no duplicates or video downloads. That timing covers the list only. Viewing and analysis come next.
+> Open a local recording, see a timestamped overview and replay the key seconds without waiting for a transcript. Across 20 long videos, the median time to extract 16 evenly spaced frames dropped from **3.26 seconds in 0.8.0 to 1.98 seconds**.
 
 <details>
-<summary>What else improved in 0.8.0?</summary>
+<summary><strong>What got faster, and what can I find now?</strong></summary>
 
-- **Spot names on screen.** Across six handpicked video segments, 3 of 360 preview tiles switched to nearby frames showing the names and roles of two interviewees. The tile count stayed the same.
-- **Follow a pen through turns.** With the same 16 points per path, the number of frames where the tracked position was within 3 pixels rose from **434 to 458** out of 490 scorable frames in one handwriting clip, measured at 160 × 90.
-- **Read less repeated text.** DSH can list shared titles, sources and warnings once when searching one video for several phrases. Replaying 33 search responses reduced their text length by **45.8%** while preserving every field. This figure covers search responses only.
+- **See the change.** Fetching 16 consecutive samples 250 ms apart took **1.04 s** at the median, down from **1.53 s**. Across both tests, all 640 matching frames were pixel-identical. These timings cover frame extraction at 480 px wide, excluding the agent’s response time.
+- **Replay the whole phrase.** If a term spans two adjacent subtitles, search can return both lines with their full time range. Across nine MIT lectures, the first result matched the right moment for **72 of 72** such phrases, up from **47** in 0.8.0.
+- **Check the original.** In DSH, try “Did the creator give a release date in the replay? Find the exact quote.” The agent gets a reminder to check the recording before answering. If you only want a list, it can stop at the titles.
+- **Recover from a stalled download.** If a Bilibili media server times out, Video2Agent can retry the affected track on a backup server when one is available.
+
+[Full changelog](https://github.com/Harm0ny-AI/Video2Agent/blob/main/CHANGELOG.md)
+
+</details>
+
+<details>
+<summary><strong>From one Bilibili profile to five videos worth watching</strong></summary>
+
+“Find this creator’s five most watched job-hunting videos from the past year. Compare the first 30 seconds of each. Which opening works best, and why? Link to the originals.”
+
+Give your agent a profile URL or UID. In one signed-in test, Video2Agent listed **308 public uploads in 14.6 seconds** with no duplicates or video downloads. This timing covers the list only. Your agent can filter by title, date and views before opening any videos.
 
 Creator lists require browser support. Some profiles require sign-in. If access is interrupted, your agent can report progress and resume once access returns.
 

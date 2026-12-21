@@ -64,6 +64,25 @@ def _make_sample_mp4(target: Path, *, duration_s: float = 3.0) -> bool:
 
 
 class McpProtocolUnitTests(unittest.TestCase):
+    def test_recent_preview_without_times_repeats_overview_but_zero_is_a_detail(self):
+        from video2agent import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = McpServer(home=tmp)
+            self.addCleanup(server.close)
+            vid = "vid_recent"
+            server._preview_ids.append(vid)
+            with patch.object(cli, "resolve_frame_source", return_value=(vid, False)), \
+                    patch.object(cli, "frames", return_value={"ok": True}) as frames:
+                server._tool_frames({"video_id": vid, "count": 12})
+                self.assertIsNone(frames.call_args.kwargs["at_ms"])
+                self.assertTrue(frames.call_args.kwargs["sheet"])
+                server._tool_frames({"video_id": vid, "at": "0"})
+                self.assertEqual(frames.call_args.kwargs["at_ms"], 0)
+                self.assertFalse(frames.call_args.kwargs["sheet"])
+                server._tool_frames({"video_id": "vid_other"})
+                self.assertEqual(frames.call_args.kwargs["at_ms"], 0)
+
     def test_evidence_missing_location_remedy_explains_search_hit_usage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             reply = McpServer(home=tmp).handle_message({
@@ -827,6 +846,20 @@ class McpStdioE2ETests(unittest.TestCase):
                 list_resp, _ = recv_for(2)
                 self.assertEqual(len(list_resp["result"]["tools"]), 11)
 
+                # One call on a new file gives a whole-video sheet. Asking for a
+                # transcript afterwards still indexes the same source.
+                send({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": {"name": "video_frames", "arguments": {"video_id": str(video_path), "count": 4}},
+                })
+                preview, _ = recv_for(101)
+                self.assertFalse(preview["result"]["isError"], preview)
+                blocks = preview["result"]["content"]
+                self.assertEqual(sum(c["type"] == "image" for c in blocks), 1)
+                sheet = json.loads(next(c["text"] for c in blocks if c["type"] == "text"))
+                self.assertEqual(len(sheet["windows"]), 4)
+                self.assertGreater(sheet["windows"][-1]["at_ms"], 2000)
+
                 # 2. Ingest local MP4 with sidecar SRT (fast profile exercises ffmpeg + frames + scenes + DB + FTS)
                 send({
                     "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -842,6 +875,7 @@ class McpStdioE2ETests(unittest.TestCase):
                 self.assertEqual(ingest_data["state"], "ready")
                 vid = ingest_data["video_id"]
                 self.assertTrue(vid.startswith("vid_"))
+                self.assertEqual(sheet["video_id"], vid)
                 self.assertTrue(any(n.get("method") == "notifications/progress" for n in progress_notes))
 
                 # 3. Digest returns contact sheet ImageContent + redacted JSON

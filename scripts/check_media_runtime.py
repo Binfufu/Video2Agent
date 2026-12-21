@@ -41,7 +41,11 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parent = root / ".promo"
     parent.mkdir(exist_ok=True)
-    base = tempfile.mkdtemp(dir=parent, prefix="quiet-media-")
+    with tempfile.TemporaryDirectory(dir=parent, prefix="quiet-media-") as base:
+        return run_checks(root, base, args.suite)
+
+
+def run_checks(root, base, suite):
     os.environ.update(VIDEO2AGENT_HOME=str(Path(base) / "library"), VIDEO2AGENT_NO_UPDATE_CHECK="1",
                       PYTHONPATH=str(root / "src"), PYTHONDONTWRITEBYTECODE="1",
                       TEMP=base, TMP=base, TMPDIR=base)
@@ -51,7 +55,7 @@ def main():
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         print(f"Preflight stopped: {error}", file=sys.stderr)
         return 78  # The release gate must not launch other media consumers.
-    if args.suite:
+    if suite:
         # Tests intentionally replace or clear tool overrides to exercise discovery.
         for key in ("FFPROBE_BIN", "FFMPEG_BIN"):
             os.environ.pop(key, None)

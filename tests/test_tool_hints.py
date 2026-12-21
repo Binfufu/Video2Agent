@@ -1,7 +1,7 @@
 import os
-import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from video2agent import media, perception
@@ -129,44 +129,34 @@ class MissingFfmpegPathTests(unittest.TestCase):
 
     def test_doctor_reports_the_override(self):
         from video2agent import config
-        handle, path = tempfile.mkstemp(suffix=".exe")
-        os.close(handle)
-        home = tempfile.mkdtemp(prefix="vp-doctor-")
-        try:
+        with tempfile.TemporaryDirectory(prefix="vp-doctor-") as home:
+            path = str(Path(home) / "fake.exe")
+            Path(path).touch()
             with patch.dict(os.environ, {"VIDEO2AGENT_HOME": home, "FFMPEG_BIN": path, "FFPROBE_BIN": path}):
                 checks = {check["name"]: check for check in config.doctor()["checks"]}
             self.assertTrue(checks["ffmpeg"]["ok"])
             self.assertEqual(checks["ffmpeg"]["detail"], path)
             self.assertTrue(checks["ffprobe"]["ok"])
-        finally:
-            os.unlink(path)
-            shutil.rmtree(home, ignore_errors=True)
 
     def test_doctor_names_a_bad_override(self):
         from video2agent import config
-        home = tempfile.mkdtemp(prefix="vp-doctor-")
         bad = r"C:\nope\ffmpeg.exe"
-        try:
+        with tempfile.TemporaryDirectory(prefix="vp-doctor-") as home:
             with patch.dict(os.environ, {"VIDEO2AGENT_HOME": home, "FFMPEG_BIN": bad}):
                 checks = {check["name"]: check for check in config.doctor()["checks"]}
             self.assertFalse(checks["ffmpeg"]["ok"])
             self.assertIn("不存在", checks["ffmpeg"]["detail"])
-        finally:
-            shutil.rmtree(home, ignore_errors=True)
 
     def test_cloud_duration_maps_a_missing_ffprobe(self):
         from video2agent import cloud
-        empty = tempfile.mkdtemp(prefix="vp-empty-path-")
-        try:
+        with tempfile.TemporaryDirectory(prefix="vp-empty-path-") as empty:
             with (patch.dict(os.environ, {"PATH": empty, "VIDEO2AGENT_HOME": empty}, clear=True),
                   patch("video2agent.util._managed_tool_path", return_value=None),
                   patch("video2agent.util._winget_tool_path", return_value=None),
                   patch("video2agent.ffmpeg_tools._platform_builds", return_value=())):
                 with self.assertRaises(Video2AgentError) as ctx:
-                    cloud._duration(__import__("pathlib").Path("whatever.mp3"))
+                    cloud._duration(Path("whatever.mp3"))
             self.assertEqual(ctx.exception.code, "E_FFMPEG")
-        finally:
-            shutil.rmtree(empty, ignore_errors=True)
 
 
 if __name__ == "__main__":

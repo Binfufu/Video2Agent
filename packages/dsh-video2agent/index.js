@@ -746,14 +746,14 @@ function subtitleLanguageSetup(overview) {
 }
 
 // This section is active only while the plugin is enabled.
-const VIDEO_ROUTING_PROMPT = `## Video2Agent — use for video tasks
+const VIDEO_ROUTING_PROMPT = `## Video2Agent — find original footage
 
-Respect the user's choice of source. Skip unrelated requests and requests to avoid video.
+Use video2agent find first for video requests, creator posts, demonstrations, hands-on comparisons and claims about what happened on camera, even after web search or without a link. Inspect supplied sources directly. Skip unrelated requests. Respect source choices. Account or library access only on request.
 For a local video and a purely visual question at known times, use ingest with source, scope:"visual" and at to get the frames immediately. For speech, sound, general analysis or a URL, ingest normally; use wait_ms:90000 with one source needed now. Use job_id only to check progress and video_id to inspect content. Reuse sufficient text and inspect frames for visual claims.
 Known times: inspect those exact frames first. For a short sequence use one sheet (start/end, windows:16). For multiple unknown events in long videos, first locate them with frames mode:"survey" (start/end only, successive 3–6 min ranges). Batch independent ranges. Sparse samples cannot prove absence.
 For actions, use at with around:1 to see a second before and after up to five moments on one sheet. Batch close-ups with comma-separated at and crop. For counts, group continuous phases, distinguish replays and check endings. Reuse supported evidence. When observations conflict or remain uncertain, use frames checks once with their times. Omit answers for a single doubt. Never invent a second view. Expand only for unresolved order or counts. Flag uncertainty.
 For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
-Use find with a concrete query. Try a different search term only when useful. For Bilibili uploads use find with creator alone, then creator and cursor until complete or blocked. Do not ingest for list requests.
+Use find with a concrete query. Try a different search term only when useful. Bilibili posts: use creator alone with UID or space URL. For names search by query first. Page with cursor as needed. Do not ingest for list requests.
 Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
 For custom analysis you can use code on authorized local media. Keep private recordings local unless the user agrees otherwise.
 When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.`
@@ -1606,12 +1606,18 @@ function commandArgs(args) {
       if (args.scale !== undefined) out.push('--scale', String(Math.max(1, Math.min(3, Number(args.scale) || 1))))
       return out
     }
-    if (!windowed && !hasEdge(args.at)) return null
+    if (!windowed && !hasEdge(args.at)) {
+      const file = String(args.video_id)
+      if (!path.isAbsolute(file) || /^[/\\]{2}/.test(file) || args.around != null || args.mode === 'change') return null
+      return ['frames', file, '--count', String(clampInt(args.count, 10, 2, 16)), '--sheet', '--json']
+    }
     const out = ['frames', String(args.video_id)]
+    const local = path.isAbsolute(String(args.video_id))
+    const localSheet = local && args.sheet == null && (windowed || String(args.at).includes(','))
     if (windowed) {
       if (hasEdge(args.start)) out.push('--start', String(args.start))
       if (hasEdge(args.end)) out.push('--end', String(args.end))
-      const maxCap = args.sheet ? 16 : 15
+      const maxCap = args.sheet || localSheet ? 16 : 15
       const cap = Number(args.count) > 1 ? clampInt(args.count, 12, 1, maxCap) : clampInt(args.max, 12, 1, maxCap)
       out.push('--fps', String(clampInt(args.fps, 5, 1, 8)), '--max', String(cap),
         '--mode', args.mode === 'change' ? 'change' : 'uniform')
@@ -1623,7 +1629,8 @@ function commandArgs(args) {
     // moment lists before decoding, preserving explicit requests for originals.
     const atParts = windowed ? [] : String(args.at).split(',').filter(s => s.trim())
     const manyMoments = atParts.length > 7 || (atParts.length === 1 && Number(args.count) >= 8)
-    if (args.sheet || (args.sheet == null && manyMoments)) out.push('--sheet')
+    if (args.sheet || localSheet || (args.sheet == null && manyMoments)) out.push('--sheet')
+    else if (local && args.sheet === false) out.push('--no-sheet')
     if (args.crop) out.push('--crop', String(args.crop))
     if (args.scale !== undefined) out.push('--scale', String(Math.max(1, Math.min(3, Number(args.scale) || 1))))
     out.push('--json')
@@ -5760,11 +5767,9 @@ function guardWrite(req, res) {
   tools.register({
     name: 'video2agent',
     description:
-      'Video and screen-recording perception + retrieval for agents. Use it for UI motion/QA, '
-      + 'animations, tutorials, demos, and timestamp/frame questions, even when the user never says '
-      + '"video". Also use it when a question is best answered by fresh video — game season/patch tier '
-      + 'lists, loadouts, reviews, recipes, travel, breaking visual topics — and search Bilibili + Douyin with find. '
-      + 'Not for a static screenshot, pure audio, or a live stream. Pick one command: '
+      'Find creator uploads, replays and original clips. Check recorded claims, inspect links or local video. '
+      + 'Use for fresh video evidence, hands-on tests, tutorials, demos, gameplay, UI motion and exact frames. '
+      + 'Skip live feeds, still images and audio alone. '
       + 'find (Bilibili by default; scope:"douyin" for Douyin, or when the Douyin search setting is enabled; scope:library searches the library; a url resolves title/cover/duration), '
       + 'ingest (path/URL, video_ids shortlist, job_id poll, campaign_id advance), '
       + 'outline (detail:digest for transcript/OCR/keyframes/cuts, overview, map), '
@@ -5863,7 +5868,7 @@ function guardWrite(req, res) {
         covers: { type: 'boolean', description: 'find: OCR covers for visual matching (default off, ~10s).' },
         source: { type: 'string', description: 'ingest: local path or URL. For pixels only at known times, pass an absolute local video path with scope:visual and at. Returns frames without transcribing. Ingest normally for speech.' },
         url: { type: 'string', description: 'find: preview a video URL for title, cover, duration, chapters, and Bilibili parts when available. YouTube playlist URLs list entries.' },
-        video_id: { type: 'string', description: 'Target video: a vid_ id, or the BV id / URL of an indexed video (resolved automatically).' },
+        video_id: { type: 'string', description: 'Video ID or indexed BV/URL. For frames pass an absolute local video path directly. Omit times for a whole-video sheet. Reuse the returned ID.' },
         compare_video_ids: {
           type: 'array',
           items: { type: 'string' },
@@ -5923,7 +5928,7 @@ function guardWrite(req, res) {
         start: { type: 'string', description: 'Range start: seconds by default (548), or 548s / 00:09:08 / 548000ms.' },
         end: { type: 'string', description: 'Range end, same units as start (seconds by default).' },
         max_chars: { type: 'number', description: 'transcript: text budget (default 6000).' },
-        count: { type: 'number', description: 'frames: 1-8 frames (use count:1 only when counting, reading small UI, or confirming an ambiguous tile); outline: 1-16 keyframes (default 9).' },
+        count: { type: 'number', description: 'frames: 1-8 at a time, or 2-16 across a local path without times (default 10). For small UI inspect one at time. outline: 1-16 keyframes (default 9).' },
         fps: { type: 'number', description: 'frames window 1-8; perceive 1-30.' },
         max_frames: { type: 'number', description: 'perceive: decode cap (100-40000).' },
         brief: { type: 'boolean', description: 'perceive: cuts + 4 moments in surveys. Explicit event review stays detailed.' },
@@ -6179,8 +6184,8 @@ function guardWrite(req, res) {
                 action: 'ingest',
                 tool: 'video2agent',
                 command: 'ingest',
-                why: 'Raw discover results are not a card. Filter them first, then start only the ones you recommend.',
-                rule: 'Pick the genuinely relevant candidates; pass them as video_ids with default_selected (at most ' + processLimit + ') and one primary to ingest. The Host starts only the selected videos. shortlist is not a tool command, so do not call it.',
+                why: 'Titles are leads. Stop for listings. For content, verify the relevant passage or frames. If unavailable, report the gap.',
+                rule: 'One source: ingest with source set to the original URL and wait_ms:90000, then read or frames with the returned video_id. For a selection use ingest with video_ids, default_selected (up to ' + processLimit + ') and one selected primary.',
               }
               parsed.next_step.ts = Date.now()
               text = JSON.stringify(parsed)
