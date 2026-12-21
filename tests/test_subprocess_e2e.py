@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video2agent.ingest_jobs import try_claim
-from video2agent.util import pid_alive
+from video2agent.util import _direct_media_command, pid_alive
 
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"ready", "failed", "canceled"}
@@ -49,6 +49,28 @@ def cleanup_workspace(workspace):
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_chocolatey_shim_uses_only_an_unambiguous_media_binary(self):
+        promo = ROOT / ".promo"
+        promo.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=promo) as temp, patch.dict(os.environ, ChocolateyInstall=temp):
+            root = Path(temp)
+            shim = root / "bin" / "ffmpeg.exe"
+            shim.parent.mkdir()
+            shim.touch()
+            cmd = [str(shim), "-version"]
+            self.assertEqual(_direct_media_command(cmd), cmd)
+            tools = root / "lib" / "ffmpeg" / "tools"
+            actual = tools / "ffmpeg-release" / "bin" / shim.name
+            actual.parent.mkdir(parents=True)
+            actual.touch()
+            self.assertEqual(_direct_media_command(cmd), [str(actual), "-version"])
+            custom = [str(root / "custom" / shim.name)]
+            self.assertEqual(_direct_media_command(custom), custom)
+            other = tools / "old" / "bin" / shim.name
+            other.parent.mkdir(parents=True)
+            other.touch()
+            self.assertEqual(_direct_media_command(cmd), cmd)
+
     def test_commands_cannot_consume_pending_mcp_input(self):
         # Put a complete request in the parent's pipe before the helper starts.
         # An interactive subprocess would otherwise be able to steal its first byte.

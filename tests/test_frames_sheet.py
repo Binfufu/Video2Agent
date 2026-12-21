@@ -30,8 +30,9 @@ class FramesSheetTests(unittest.TestCase):
         db = Database(self.cfg.db_path)
         try:
             db.upsert_video({
-                "id": VID, "source_kind": "local", "source_uri": str(self.media),
-                "source_path": str(self.media), "title": "sheet", "duration_ms": 60_000,
+                # Ingest stores the resolved path, even when Windows TEMP uses an 8.3 alias.
+                "id": VID, "source_kind": "local", "source_uri": str(self.media.resolve()),
+                "source_path": str(self.media.resolve()), "title": "sheet", "duration_ms": 60_000,
                 "status": "ready", "analysis_version": "0.2",
             })
         finally:

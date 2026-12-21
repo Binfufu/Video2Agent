@@ -355,11 +355,31 @@ def no_window_kwargs() -> dict[str, Any]:
     return {}
 
 
+def _direct_media_command(args: Sequence[str]) -> Sequence[str]:
+    """Avoid cancelling only the Chocolatey shim while its encoder keeps running."""
+    exe = Path(args[0])
+    if exe.name.lower() not in ("ffmpeg.exe", "ffprobe.exe") or not exe.is_absolute():
+        return args
+    root = Path(os.environ.get("ChocolateyInstall") or r"C:\ProgramData\chocolatey")
+    if exe.parent != root / "bin" or not exe.is_file():
+        return args
+    tools = root / "lib" / "ffmpeg" / "tools"
+    try:
+        binaries = [p for p in tools.glob(f"*/bin/{exe.name}") if p.is_file()]
+        if len(binaries) == 1 and binaries[0].resolve().is_relative_to(tools.resolve()):
+            return [str(binaries[0]), *args[1:]]
+    except (OSError, RuntimeError):
+        pass
+    return args
+
+
 def run_cancelable(
     args: Sequence[str], *, timeout: float | None, check_cancel: Callable[[], None], **kwargs: Any,
 ) -> subprocess.CompletedProcess:
     """Wait for a child in bounded intervals and reap it on cancellation."""
     check_cancel()
+    if os.name == "nt":
+        args = _direct_media_command(args)
     deadline = None if timeout is None else time.monotonic() + timeout
     with ExitStack() as captures:
         output = {}
