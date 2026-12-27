@@ -294,19 +294,9 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
                     # (observed with an AI track). Surface that too; otherwise the
                     # doctor says "alignment ok" while the transcript is useless.
                     full = db.get_video(video["id"])
-                    metrics = (full.get("meta") or {}).get("analysis_metrics") or {} if full else {}
-                    if (
-                        metrics.get("transcript_source") == "caption"
-                        and str((full or {}).get("platform") or "").lower() != "youtube"
-                    ):
-                        from .captions import caption_content_mismatch, caption_track_trusted
-                        # The same trust policy as the read gate: an authoritative
-                        # platform track is trusted for identity.
-                        if not caption_track_trusted(metrics.get("caption_track")):
-                            segs = db.get_segments(video["id"], limit=120)
-                            meta = (full or {}).get("meta") or {}
-                            if caption_content_mismatch(segs, (full or {}).get("title"), meta.get("description"), meta.get("tags")):
-                                bad.append(f"{video['id']} 字幕内容与标题不匹配")
+                    from .pipeline import _stored_caption_mismatch
+                    if full and _stored_caption_mismatch(db, full):
+                        bad.append(f"{video['id']} 字幕内容与标题不匹配")
             add(
                 "transcript_alignment",
                 not bad,

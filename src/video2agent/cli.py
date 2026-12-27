@@ -352,6 +352,19 @@ def _log_tool_result(data: Any) -> None:
 _SEARCH_COMPACT_FIELDS = ("evidence_id", "video_id", "title", "timecode", "end_timecode", "snippet", "modalities", "score")
 
 
+def _search_modalities(names: list[str]) -> list[str]:
+    """Normalize one common speech synonym consistently for both search modes."""
+    known = {"transcript", "ocr", "visual", "video", "caption", "asr", "segment",
+             "video_meta", "ocr_track", "visual_segment"}
+    values = [name.strip().lower() for name in names if name.strip()]
+    values = ["transcript" if name == "speech" else name for name in values]
+    unknown = [name for name in values if name not in known]
+    if unknown:
+        raise Video2AgentError("E_BAD_MODALITY", "不认识的模态：" + ", ".join(unknown),
+                               "可用：" + ", ".join(sorted(known)) + "。")
+    return values
+
+
 def _compact_search(data: Any) -> Any:
     """Drop repeated envelope fields from search hits; keep what evidence needs."""
     if not isinstance(data, dict):
@@ -359,6 +372,18 @@ def _compact_search(data: Any) -> Any:
     if isinstance(data.get("queries"), list):
         out = dict(data)
         out["queries"] = [_compact_search(q) if isinstance(q, dict) else q for q in data["queries"]]
+        if "results" in data:
+            fields = (*_SEARCH_COMPACT_FIELDS, "source", "matched_queries", "ocr_reliable")
+            rows = []
+            for row in data["results"]:
+                slim = {k: row[k] for k in fields if k in row}
+                for k in ("confidence", "visual_types"):
+                    if row.get(k) not in (None, []):
+                        slim[k] = row[k]
+                if "end_timecode" not in slim and row.get("end_ms") is not None:
+                    slim["end_timecode"] = format_timecode(row["end_ms"])
+                rows.append(slim)
+            out["results"] = rows
         out["compact"] = True
         return out
     rows = []
@@ -450,13 +475,24 @@ def _print_discover(data: dict[str, Any]) -> None:
     for i, c in enumerate(data.get("candidates") or [], 1):
         dur = format_duration(c.get("duration_ms")) if c.get("duration_ms") else "?"
         print(f"{i:>2}. {c.get('title')}  ({dur})  {c.get('uploader') or ''}")
+        if data.get("creator"):
+            plays = (c.get("stats") or {}).get("play")
+            print(f"    {c.get('published_at') or '?'} · 播放 {plays if plays is not None else '未知'}")
         print(f"    {c.get('url')}")
     if data.get("creator"):
         print(f"已获取 {data['collected']} / {data['total'] if data['total'] is not None else '?'} 条投稿")
+        if data.get("saved"):
+            label = "保存于" if data.get("collected_at_source") == "collection" else "清单修改于"
+            print(f"仅查本机清单，{label} {data.get('collected_at') or '未知时间'}。")
+        if "matched" in data:
+            print(f"已获取的投稿中有 {data['matched']} 条符合条件。")
+        if data.get("ranking_pending"):
+            print("清单还未读完，暂不排名。")
         if data.get("message"):
             print(data["message"])
-        if data.get("next_cursor"):
-            print(f"继续读取：--creator {data['creator']} --cursor {data['next_cursor']}")
+        if cursor := data.get("next_cursor") or data.get("resume_cursor"):
+            hint = "继续联网读取，去掉 --saved" if data.get("resume_cursor") else "继续读取"
+            print(f"{hint}，保留原条件并使用 --cursor {cursor}")
     if data.get("cover_sheet"):
         print(f"covers: {data['cover_sheet']}")
 
@@ -482,8 +518,23 @@ def _print_overview(data: dict[str, Any]) -> None:
 
 
 def _print_search(data: dict[str, Any]) -> None:
-    print(f"query: {data.get('query')}  results: {len(data.get('results') or [])}")
+    print(f"query: {data.get('query') or data.get('queries')}  results: {len(data.get('results') or [])}")
+    if "coverage" in data:
+        stats = data["coverage"]
+        print(f"可用视频 {stats['ready']} 条，其中有语音文字 {stats['speech']} 条，有画面文字 {stats['ocr']} 条。")
+        for item in data.get("unavailable", []):
+            ref = f"第 {item['index'] + 1} 条" if "index" in item else item["video_id"]
+            reason = "不在筛选范围内" if item["reason"] == "outside_scope" else "暂无可检索内容"
+            print(f"指定视频 {ref} {reason}。")
+        if data.get("caption_mismatch"):
+            print(f"已跳过 {len(data['caption_mismatch'])} 条字幕可能与视频不符的记录。")
+        if data.get("unsearched_queries"):
+            print(f"另有 {len(data['unsearched_queries'])} 个关键词未查，请分批查询。")
     for r in data.get("results") or []:
+        if "coverage" in data:
+            print(f"- {r['title']}  {r['timecode']}–{r['end_timecode']}  {r['source']}")
+            print(f"  {r['snippet']}  {r.get('url') or r['video_id']}")
+            continue
         print(f"- {r['timecode']}  [{r.get('score'):.2f}]  {r.get('snippet')}")
         print(f"  {r.get('citation')}  {r.get('modalities')}  {r.get('why')}")
     # A human reading "results: 0" must see the same partial/no-match reason the
@@ -627,6 +678,9 @@ def _make_parser() -> argparse.ArgumentParser:
     d = cmd("discover", "Find candidate videos across YouTube, Bilibili, and Douyin")
     d.add_argument("query", nargs="?")
     d.add_argument("--creator", help="Bilibili creator UID or space URL. List uploads without downloading videos.")
+    d.add_argument("--titles", nargs="+", help="With --creator, match any literal title phrase (up to 8).")
+    d.add_argument("--saved", action="store_true", help="With --creator, use only the existing offline snapshot.")
+    d.add_argument("--sort", choices=["default", "views", "recent"], default="default", help="Creator listing order")
     d.add_argument("--cursor", help="Continue the same creator listing using next_cursor")
     d.add_argument("--platform", choices=["auto", "all", "bilibili", "douyin", "youtube", "youtube_bilibili"], default="auto",
                    help="Search source (default auto: uses query language + settings preference)")
@@ -729,6 +783,9 @@ def _make_parser() -> argparse.ArgumentParser:
     s = cmd("search", "Search inside indexed videos")
     s.add_argument("query")
     s.add_argument("--video", default=None)
+    s.add_argument("--video-ids", dest="search_ids", nargs="+", help="Search passages within 1-30 indexed video IDs")
+    s.add_argument("--per-video", type=int, help="Find passages across videos, with at most 1-5 per video")
+    s.add_argument("--uploader", help="Find passages from this indexed author or UID")
     s.add_argument("--collection", default=None)
     s.add_argument("--start", default=None)
     s.add_argument("--end", default=None)
@@ -1482,7 +1539,8 @@ def read_transcript(
         video = db.get_video(video_id)
         caption_pending = bool(db.active_caption_job(video))
         video = require_ready(video, video_id, allow_transcript=caption_pending)
-        if _stored_caption_mismatch(db, video):
+        caption_notices = []
+        if _stored_caption_mismatch(db, video, warnings=caption_notices):
             source = video.get("source_uri") or video_id
             raise Video2AgentError(
                 "E_CAPTION_CONTENT_MISMATCH",
@@ -1496,6 +1554,7 @@ def read_transcript(
     stored_warnings = video.get("warnings") or []
     warnings = ([*stored_warnings, CAPTION_READY_WARNING] if caption_pending else
                 [w for w in stored_warnings if w.get("code") == "PARTIAL_CAPTIONS_RETAINED"])
+    warnings.extend(w for w in caption_notices if w not in warnings)
     if fitted["unit_fixed"]:
         warnings.append({
             "code": "TIME_UNIT_FIXED",
@@ -1698,11 +1757,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.creator is not None:
                 from .creator import discover_creator
 
-                if (args.query or args.uploader or args.before or args.after
-                        or args.platform not in ("auto", "bilibili")):
-                    raise Video2AgentError("E_ARGS", "请单独提供 B 站主页或 UID。")
-                data = discover_creator(cfg, args.creator, cursor=args.cursor, limit=args.limit)
-            elif not args.query or args.cursor is not None:
+                if args.query or args.uploader or args.platform not in ("auto", "bilibili"):
+                    raise Video2AgentError("E_ARGS", "请提供 B 站主页或 UID，并用 --titles 筛选投稿标题。")
+                data = discover_creator(cfg, args.creator, cursor=args.cursor, limit=args.limit, titles=args.titles,
+                                        saved=args.saved, after=args.after, before=args.before, sort=args.sort)
+            elif not args.query or args.cursor is not None or args.titles is not None or args.saved or args.sort != "default":
                 raise Video2AgentError("E_ARGS", "请输入关键词，或用 --creator 指定 B 站主页。")
             elif args.platform == "auto":
                 from .discover import discover_auto
@@ -1956,21 +2015,27 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {row['aspect']}: {row['coverage']}  {len(row['hits'])} hit(s)")
             return 0
         if args.command == "search":
-            modalities = ([m.strip().lower() for m in args.modalities.split(",") if m.strip()]
-                          if args.modalities else None)
-            if modalities:
-                known = {"transcript", "ocr", "visual", "video", "caption", "asr", "segment",
-                         "video_meta", "ocr_track", "visual_segment"}
-                unknown = [m for m in modalities if m not in known]
-                if unknown:
-                    raise Video2AgentError(
-                        "E_BAD_MODALITY",
-                        "不认识的模态：" + ", ".join(unknown),
-                        "可用：" + ", ".join(sorted(known)) + "。",
-                    )
+            modalities = _search_modalities(args.modalities.split(",")) if args.modalities else None
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
-            video_id = resolve_video_ref(cfg, args.video) if args.video else None
+            if args.per_video is not None or args.search_ids is not None or args.uploader is not None:
+                from .cross_search import search_sources
+
+                if args.video is not None and args.search_ids is not None:
+                    raise Video2AgentError("E_ARGS", "请选择 --video 或 --video-ids，不能同时使用。")
+                refs = [args.video] if args.video is not None else args.search_ids
+                data = search_sources(
+                    cfg, [args.query, *(args.queries or [])], video_ids=refs,
+                    per_video=args.per_video if args.per_video is not None else 2,
+                    uploader=args.uploader, collection=args.collection, limit=args.limit,
+                    start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+                )
+                if as_json:
+                    _emit(data, True, compact=args.compact)
+                else:
+                    _print_search(data)
+                return 0
+            video_id = resolve_video_ref(cfg, args.video) if args.video is not None else None
             if args.queries:
                 data = search_queries(cfg, [args.query, *args.queries], video_id=video_id,
                                        collection=args.collection, limit=args.limit,

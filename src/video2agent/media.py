@@ -5,12 +5,14 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.request
 import wave
+from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
@@ -238,6 +240,91 @@ def extract_display_frame(video_path: str | Path, at_ms: int, out_path: str | Pa
             raise Video2AgentError("E_FRAME", f"No display frame at {at_ms} ms.", "Check the video and duration.")
         os.replace(stage, out)
     return out
+
+
+def _display_pts(source: Path, times: list[int], home: Path | None) -> tuple[int, int, dict[int, int]] | None:
+    """Map milliseconds to the preceding presentation tick on a short, seekable recording."""
+    limit = 4096
+    res = run([
+        _ffprobe(home=home), "-v", "error", "-select_streams", "V:0",
+        "-read_intervals", f"%+#{limit}", "-show_entries",
+        "format=start_time:stream=index,time_base,start_pts,duration_ts,codec_name:packet=pts,flags",
+        "-of", "json", str(source),
+    ], timeout=5)
+    if not res.ok:
+        return None
+    data = json.loads(res.stdout)
+    stream = data["streams"][0]
+    num, hz = map(int, str(stream["time_base"]).split("/"))
+    if num != 1 or not 1 <= hz <= 1_000_000 or stream["codec_name"] != "h264":
+        return None
+    start = int(stream["start_pts"])
+    end = int(stream["duration_ts"])
+    origin = float(data["format"]["start_time"])
+    if (start < 0 or not math.isclose(origin, start / hz, abs_tol=1e-6, rel_tol=0)
+            or times[-1] * hz >= 1000 * end or len(data["packets"]) >= limit):
+        return None
+    # B-frames arrive in decode order. Discard edit-list preroll and don't
+    # guess if a timestamp is ambiguous or no long hold was actually found.
+    pts = sorted(int(p["pts"]) - start for p in data["packets"] if "D" not in p["flags"])
+    if (not pts or pts[0] != 0 or pts[-1] >= end or len(set(pts)) != len(pts)
+            or not any((b - a) * 1000 >= 120 * hz for a, b in zip(pts, [*pts[1:], end]))):
+        return None
+    return int(stream["index"]), hz, {t: pts[bisect_right(pts, t * hz // 1000) - 1] for t in times}
+
+
+def extract_held_frames(video_path: str | Path, times_ms: list[int], out_dir: Path, *,
+                        width: int | None, fmt: str, prefix: str, home: Path | None,
+                        fps: float | None, duration_ms: int) -> dict[int, Path]:
+    """Show what is on screen during a hold. Return {} to use the ordinary decoder."""
+    source = Path(video_path)
+    if (not times_ms or len(times_ms) > 24 or not 0 < duration_ms <= 40_000 or min(times_ms) < 0
+            or fmt != "jpg" or source.suffix.lower() not in (".mp4", ".m4v", ".mov")
+            or not fps or not 0 < fps <= 240):
+        return {}
+    # Avoid an additional probe on common frame rates. The average rate
+    # alone is never enough to opt into the alternate decoding path.
+    if fps >= 12 and (abs(fps - round(fps)) < .0001
+                      or any(abs(fps - f * 1000 / 1001) < .0001 for f in (24, 30, 60, 120))):
+        return {}
+    result: dict[int, Path] = {}
+    try:
+        info = _display_pts(source, sorted(set(times_ms)), home)
+        if not info:
+            return {}
+        stream, hz, schedule = info
+        ticks = sorted(set(schedule.values()))
+        expr = "+".join(f"eq(pts,{p})" for p in ticks)
+        vf = f"settb=1/{hz},select='{expr}'"
+        if width and width > 0:
+            vf += f",scale=w='min(iw,{int(width)})':h=-2"
+        cmd = [_ffmpeg(home=home), "-nostdin", "-v", "error", "-copyts", "-start_at_zero",
+               "-filter_threads", "1", "-threads", "2"]
+        if ticks[0] > 2 * hz:
+            cmd.extend(["-ss", f"{ticks[0] / hz - 1:.6f}", "-noaccurate_seek"])
+        # Name outputs by their actual timestamp. Never shift later labels
+        # when a decoder skips a picture or rounds a seek differently.
+        with tempfile.TemporaryDirectory(dir=out_dir) as stage:
+            res = run([*cmd, "-i", str(source), "-map", f"0:{stream}", "-an", "-sn", "-dn",
+                       "-vf", vf, "-fps_mode", "passthrough", "-enc_time_base", f"1:{hz}",
+                       "-frame_pts", "1", "-frames:v", str(len(ticks)), "-threads:v", "1",
+                       "-q:v", "2", str(Path(stage) / "%09d.jpg")], timeout=20)
+            paths = {p: Path(stage) / f"{p:09d}.jpg" for p in ticks}
+            if not res.ok or not all(p.is_file() and p.stat().st_size for p in paths.values()):
+                return {}
+            # Multiple requests may refer to one picture. Each crop must
+            # operate on a private path, even if the decoder only ran once.
+            for t, p in schedule.items():
+                dst = out_dir / f"{prefix}_display_{t}.jpg"
+                with paths[p].open("rb") as inp, dst.open("xb") as out:
+                    result[t] = dst
+                    shutil.copyfileobj(inp, out)
+        return result
+    except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError, Video2AgentError):
+        for path in result.values():
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+        return {}
 
 
 def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: str | Path,

@@ -67,6 +67,28 @@ class CreatorTests(unittest.TestCase):
             with self.assertRaises(Video2AgentError):
                 server._tool_discover(bad)
 
+    def test_small_request_defers_long_tail_and_resume_keeps_order(self):
+        visits = []
+
+        def source(cfg, uid, first):
+            for pn in range(first, 14):
+                visits.append(pn)
+                yield page(pn, 26, 2 * pn - 1, 2 * pn)
+
+        with patch("video2agent.creator._pages", side_effect=source):
+            first = discover_creator(self.cfg, "123", limit=1)
+            self.assertEqual(visits, [1])
+            self.assertEqual((first["total"], first["collected"]), (26, 2))
+            self.assertNotIn("blocked", first)
+            items = list(first["candidates"])
+            current = first
+            while not current["complete"]:
+                current = discover_creator(self.cfg, "123", cursor=current["next_cursor"], limit=3)
+                self.assertTrue(current["candidates"])
+                items.extend(current["candidates"])
+            self.assertEqual(visits, list(range(1, 14)))
+            self.assertEqual([r["title"] for r in items], [f"投稿{i}" for i in range(1, 27)])
+
     def test_partial_resume_without_repeating_earlier_items(self):
         def source(cfg, uid, pn):
             if pn == 1:

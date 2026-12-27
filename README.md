@@ -26,19 +26,19 @@
 
 Search YouTube, Bilibili, Douyin and local recordings with your AI agent. Compare tutorials, follow a lecture or trace a change in a screen recording. Connect through MCP or the native DSH plugin.
 
-> **New in 0.8.2 · Find the moment a demo goes wrong**
+> **New in 0.9.0 · One question, several videos**
 >
-> “The chart goes blank halfway through this recording. Show me the last click before it disappears and the first frame where the data comes back.”
+> “In my saved talks, who recommends showing the price up front, and who recommends waiting? Give me the exact quote and timestamp for each.”
 >
-> Open a local recording, see a timestamped overview and replay the key seconds without waiting for a transcript. Across 20 long videos, the median time to extract 16 evenly spaced frames dropped from **3.26 seconds in 0.8.0 to 1.98 seconds**.
+> Search across your library, one creator or a few selected videos. Ask for one passage per video to hear from more speakers. Each match includes the surrounding lines and a time range you can replay.
 
 <details>
-<summary><strong>What got faster, and what can I find now?</strong></summary>
+<summary><strong>What else changed in 0.9.0?</strong></summary>
 
-- **See the change.** Fetching 16 consecutive samples 250 ms apart took **1.04 s** at the median, down from **1.53 s**. Across both tests, all 640 matching frames were pixel-identical. These timings cover frame extraction at 480 px wide, excluding the agent’s response time.
-- **Replay the whole phrase.** If a term spans two adjacent subtitles, search can return both lines with their full time range. Across nine MIT lectures, the first result matched the right moment for **72 of 72** such phrases, up from **47** in 0.8.0.
-- **Check the original.** In DSH, try “Did the creator give a release date in the replay? Find the exact quote.” The agent gets a reminder to check the recording before answering. If you only want a list, it can stop at the titles.
-- **Recover from a stalled download.** If a Bilibili media server times out, Video2Agent can retry the affected track on a backup server when one is available.
+- **Shortlist before watching.** Filter a Bilibili creator’s uploads by title and date, rank them by views and reuse a saved list offline.
+- **Read translated subtitles.** A talk with an English title and a well-timed Chinese translation can now turn up in a Chinese search.
+- **Check the exact moment.** Replay a short screen recording more accurately when the frame rate changes.
+- **Use DeepSeek Harness 0.4.0-rc.1.** Both native and PTC modes can find passages and return frames.
 
 [Full changelog](https://github.com/Harm0ny-AI/Video2Agent/blob/main/CHANGELOG.md)
 

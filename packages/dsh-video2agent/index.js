@@ -753,7 +753,8 @@ For a local video and a purely visual question at known times, use ingest with s
 Known times: inspect those exact frames first. For a short sequence use one sheet (start/end, windows:16). For multiple unknown events in long videos, first locate them with frames mode:"survey" (start/end only, successive 3–6 min ranges). Batch independent ranges. Sparse samples cannot prove absence.
 For actions, use at with around:1 to see a second before and after up to five moments on one sheet. Batch close-ups with comma-separated at and crop. For counts, group continuous phases, distinguish replays and check endings. Reuse supported evidence. When observations conflict or remain uncertain, use frames checks once with their times. Omit answers for a single doubt. Never invent a second view. Expand only for unresolved order or counts. Flag uncertainty.
 For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
-Use find with a concrete query. Try a different search term only when useful. Bilibili posts: use creator alone with UID or space URL. For names search by query first. Page with cursor as needed. Do not ingest for list requests.
+Use find with a concrete query. Try a different search term only when useful. Bilibili posts: use creator with UID or space URL, omit query. For names search by query first. Repeat filters with cursor. Do not ingest for list requests.
+When asked for multiple library sources use find with scope:"library" and per_video. Read matching passages for context.
 Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
 For custom analysis you can use code on authorized local media. Keep private recordings local unless the user agrees otherwise.
 When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.`
@@ -1330,6 +1331,16 @@ function withCandidateProfileUrl(candidate) {
   return { ...candidate, profile_url: 'https://www.douyin.com/user/' + secUid }
 }
 
+// Multi-value arguments must reach the CLI intact. Never drop an invalid
+// filter and accidentally widen the search to an entire channel or library.
+function filterText(value) {
+  return typeof value === 'string' && !!value.trim() && !badPositional(value.trim()) && !/[\x00-\x1f\x7f]/.test(value)
+}
+
+function filterList(value, max) {
+  return Array.isArray(value) && value.length > 0 && value.length <= max && Array.from(value).every(filterText)
+}
+
 function searchTerms(args) {
   const terms = [args.query, ...(Array.isArray(args.queries) ? args.queries : [])]
   return [...new Set(terms.filter(term => typeof term === 'string').map(term => term.trim()).filter(Boolean))]
@@ -1379,6 +1390,18 @@ function reduceLocalMatches(page) {
   return JSON.stringify(out).length < JSON.stringify(page).length ? out : page
 }
 
+function validFrameCheck(check) {
+  if (!check || typeof check !== 'object' || Array.isArray(check)) return false
+  // Match Python's length for non-BMP characters as well as ordinary text.
+  const fits = (value, max) => typeof value === 'string' && Array.from(value).length <= max
+  for (const key of ['id', 'at', 'cue']) {
+    if (check[key] !== undefined && !fits(check[key], key === 'id' ? 32 : 64)) return false
+  }
+  const { answers } = check
+  return answers === undefined || (Array.isArray(answers) && answers.length === 2
+    && answers.every(answer => fits(answer, 64) && answer.trim()))
+}
+
 function commandArgs(args) {
   const command = String(args.command || '')
   if (args.checks !== undefined) {
@@ -1387,7 +1410,7 @@ function commandArgs(args) {
       || ['view', 'at', 'start', 'end', 'around', 'windows', 'crop', 'scale', 'fps', 'max', 'count'].some(k => args[k] != null)
       || (args.mode && args.mode !== 'uniform')) return null
     const payload = JSON.stringify(args.checks)
-    if (payload.length > 16384) return null
+    if (payload.length > 16384 || !args.checks.every(validFrameCheck)) return null
     return ['frames', String(args.video_id), '--checks', payload, '--json']
   }
   if (args.around != null && (command === 'frames' || (command === 'ingest' && args.scope === 'visual'))) {
@@ -1400,18 +1423,37 @@ function commandArgs(args) {
   // Eight model-facing verbs; the rest are internal CLI names. One implementation
   // and one set of argv tests serve both surfaces.
   if (command === 'find') {
-    if (args.creator != null) {
-      if (typeof args.creator !== 'string' || !args.creator.trim() || badPositional(args.creator.trim())
-        || args.query || args.queries || args.url || args.uploader || args.before || args.after || args.community || args.playlist
+    if (args.compare_video_ids !== undefined) return null
+    if (['after', 'before', 'uploader'].some(k => args[k] !== undefined && !filterText(args[k]))) return null
+    if (args.creator !== undefined) {
+      if (!filterText(args.creator) || args.community || args.playlist || args.covers
+        || ['query', 'queries', 'url', 'uploader', 'video_id', 'video_ids', 'per_video', 'start', 'end'].some(k => args[k] !== undefined)
         || (args.scope && !['auto', 'bilibili'].includes(args.scope))
-        || (args.cursor != null && (typeof args.cursor !== 'string' || !args.cursor.trim() || badPositional(args.cursor)))) return null
+        || (args.cursor !== undefined && !filterText(args.cursor))
+        || (args.titles !== undefined && !filterList(args.titles, 8))
+        || (args.sort !== undefined && !['default', 'recent', 'views'].includes(args.sort))
+        || (args.saved !== undefined && typeof args.saved !== 'boolean')) return null
       const out = ['discover', '--creator', args.creator.trim(), '--limit', String(clampInt(args.limit, 24, 1, 30))]
-      if (args.cursor != null) out.push('--cursor', args.cursor)
+      if (args.cursor) out.push('--cursor', args.cursor.trim())
+      if (args.titles) out.push('--titles', ...args.titles.map(t => t.trim()))
+      if (args.after) out.push('--after', args.after.trim())
+      if (args.before) out.push('--before', args.before.trim())
+      if (args.sort) out.push('--sort', args.sort)
+      if (args.saved) out.push('--saved')
       return [...out, '--no-covers', '--json']
     }
-    if (args.cursor != null) return null
-    if (args.url && !args.query) return commandArgs({ ...args, command: 'resolve' })
-    return commandArgs({ ...args, command: args.scope === 'library' ? 'search' : 'discover' })
+    if (['cursor', 'titles', 'sort', 'saved'].some(k => args[k] !== undefined)) return null
+    if (args.scope === 'library') {
+      if (args.url || args.after || args.before || args.community || args.playlist || args.covers) return null
+      return commandArgs({ ...args, command: 'search' })
+    }
+    if (['per_video', 'video_id', 'video_ids', 'queries', 'start', 'end'].some(k => args[k] !== undefined)) return null
+    if (args.url !== undefined) {
+      if (!filterText(args.url) || args.query !== undefined || args.uploader || args.after || args.before) return null
+      return commandArgs({ ...args, command: 'resolve' })
+    }
+    if (!filterText(args.query)) return null
+    return commandArgs({ ...args, command: 'discover' })
   }
   if (command === 'outline') {
     const detail = String(args.detail || 'digest')
@@ -1425,7 +1467,7 @@ function commandArgs(args) {
       if (!args.video_id) return null
       const limit = args.limit ?? (searchTerms(args).length > 1 ? 2 : 5)
       const out = commandArgs({ ...args, command: 'search', limit })
-      return out && [...out, '--compact']
+      return out && !out.includes('--compact') ? [...out, '--compact'] : out
     }
     return commandArgs({ ...args, command: compare ? 'compare' : 'transcript' })
   }
@@ -1529,8 +1571,8 @@ function commandArgs(args) {
     return ['overview', String(args.video_id), '--json']
   }
   if (command === 'compare') {
-    const ids = (Array.isArray(args.compare_video_ids) ? args.compare_video_ids : (Array.isArray(args.video_ids) ? args.video_ids : [])).map(String).filter(Boolean)
-    if (ids.length < 2 || ids.length > 10) return null
+    const ids = args.compare_video_ids ?? args.video_ids
+    if (!filterList(ids, 10) || ids.length < 2) return null
     const out = ['compare', ...ids]
     if (args.aspects) out.push('--aspects', String(args.aspects))
     out.push('--per-video', String(clampInt(args.per_video, 2, 1, 5)))
@@ -1651,15 +1693,30 @@ function commandArgs(args) {
     return out
   }
   if (command === 'search') {
+    const cross = args.per_video !== undefined || args.video_ids !== undefined || args.uploader !== undefined
+    if (cross && args.scope !== 'library') return null
+    if (args.video_ids !== undefined && args.video_id !== undefined) return null
+    if (args.per_video !== undefined && (!Number.isInteger(args.per_video) || args.per_video < 1 || args.per_video > 5)) return null
+    if (args.video_ids !== undefined && !filterList(args.video_ids, 30)) return null
+    if (args.uploader !== undefined && !filterText(args.uploader)) return null
+    if (args.video_id !== undefined && !filterText(args.video_id)) return null
+    if (args.queries !== undefined && !filterList(args.queries, 32)) return null
+    if (args.query !== undefined && !filterText(args.query)) return null
     const [query, ...variants] = searchTerms(args)
-    if (!query || badPositional(query) || variants.some(badPositional)) return null
-    if (args.video_id && badPositional(args.video_id)) return null
+    if (!query) return null
     // An empty --video made the CLI filter on an empty id; only pass it when real.
     const out = ['search', query, '--limit', String(clampInt(args.limit, 8, 1, 20)), '--json']
     if (args.video_id) out.splice(2, 0, '--video', String(args.video_id))
-    if (args.start !== undefined && args.start !== null && args.start !== '') out.push('--start', String(args.start))
-    if (args.end !== undefined && args.end !== null && args.end !== '') out.push('--end', String(args.end))
+    for (const k of ['start', 'end']) {
+      if (args[k] == null || args[k] === '') continue
+      if (!filterText(args[k]) && !(Number.isFinite(args[k]) && args[k] >= 0)) return null
+      out.push('--' + k, String(args[k]))
+    }
     if (variants.length) out.push('--queries', ...variants.slice(0, 7))
+    if (args.per_video !== undefined) out.push('--per-video', String(args.per_video))
+    if (args.video_ids) out.push('--video-ids', ...args.video_ids.map(id => id.trim()))
+    if (args.uploader) out.push('--uploader', args.uploader.trim())
+    if (cross || (variants.length && args.scope === 'library')) out.push('--compact')
     return out
   }
   if (command === 'digest') {
@@ -5493,6 +5550,16 @@ function guardWrite(req, res) {
     if (!last) {
       return fail('E_NO_DISCOVERY', '还没有可展示的搜索结果', '先调用 discover 搜索一次，再从返回的 candidates 里选 1-10 个。')
     }
+    if (rawIds.length > 100) {
+      return fail('E_SHORTLIST_COUNT', '单次最多 100 个候选；更多请拆成多个 campaign', '按相关性选，超过 100 个请分多个 campaign。')
+    }
+    if (args.default_selected !== undefined && !filterList(args.default_selected, 100)) {
+      return fail('E_SHORTLIST_DEFAULT', '请检查默认选中的视频。', '请从候选视频中选出 1–100 个。')
+    }
+    if (args.reasons !== undefined && (!args.reasons || typeof args.reasons !== 'object'
+      || Array.isArray(args.reasons) || Object.values(args.reasons).some(reason => typeof reason !== 'string'))) {
+      return fail('E_SHORTLIST_REASON', '选片理由需要用文字表示。', '不需要说明时可以省略 reasons。')
+    }
     // Models often copy candidate_id ("bili_BV...") into video_ids. Accept both
     // spellings and normalise to video_id; rejecting a valid id only caused retries
     // and made the turn longer (observed in the first real shortlist turn).
@@ -5518,9 +5585,6 @@ function guardWrite(req, res) {
     }
     const requestedCount = rawIds.map((v) => String(v || '').trim()).filter(Boolean).length
     const processLimit = Number(readMergedSettings().processLimit) || 10
-    if (requestedCount > 100) {
-      return fail('E_SHORTLIST_COUNT', '单次最多 100 个候选；更多请拆成多个 campaign', '按相关性选，超过 100 个请分多个 campaign。')
-    }
     if (requestedCount > processLimit && args.campaign !== true && !(Array.isArray(args.default_selected) && args.default_selected.length)) {
       return fail('E_SHORTLIST_COUNT', '单波最多 ' + processLimit + ' 个；更多视频请设置 campaign:true', '用 campaign:true 分析超过单波上限的视频；Host 会分波启动。')
     }
@@ -5764,6 +5828,8 @@ function guardWrite(req, res) {
     return '该短片近期已查看 ' + rounds + ' 组画面。请汇总已有证据并简洁作答，标注不确定处。仅当还缺关键画面时再集中补查，避免重复放大或反复确认。'
   }
   __test.reviewHint = reviewHint
+  // DSH renders the entire PTC argument type as unknown if even one nested
+  // schema uses unsupported constraints. Check sizes and map values at dispatch.
   tools.register({
     name: 'video2agent',
     description:
@@ -5835,8 +5901,6 @@ function guardWrite(req, res) {
         douyin_urls: {
           type: 'array',
           items: { type: 'string' },
-          minItems: 1,
-          maxItems: 10,
           description: 'admin douyin profiles: 1-10 profile URLs or sec_uids. The CLI validates each identity, so one bad entry does not abort the batch.',
         },
         douyin_tab: {
@@ -5852,14 +5916,15 @@ function guardWrite(req, res) {
         folder_id: { type: 'number', description: 'account favorites: folder id.' },
         days: { type: 'number', description: 'account history/analyze: window in days (default 30).' },
         account_source: { type: 'string', enum: ['favorites', 'history'], description: 'account analyze/classify-plan: favorites or history.' },
-        creator: { type: 'string', description: 'find: Bilibili UID or space URL. List uploads only.' },
-        cursor: { type: 'string', description: 'find: use next_cursor with creator until complete or blocked.' },
+        creator: { type: 'string', description: 'find: Bilibili UID/space URL. Omit query.' },
+        cursor: { type: 'string', description: 'Use next_cursor with same creator filters. Stop if blocked.' },
+        titles: { type: 'array', items: { type: 'string' }, description: 'creator: match any of 1-8 literal title substrings.' },
+        saved: { type: 'boolean', description: 'creator: saved list only, offline.' },
+        sort: { type: 'string', enum: ['default', 'recent', 'views'], description: 'creator ordering.' },
         query: { type: 'string', description: 'find: keyword. read with video_id: search within this video.' },
         queries: {
           type: 'array',
           items: { type: 'string' },
-          minItems: 1,
-          maxItems: 32,
           description: 'read with video_id or find (scope library): 8 distinct terms per call. Retry unsearched_queries separately.',
         },
         uploader: { type: 'string', description: 'find: uploader name or numeric UID.' },
@@ -5872,25 +5937,19 @@ function guardWrite(req, res) {
         compare_video_ids: {
           type: 'array',
           items: { type: 'string' },
-          minItems: 2,
-          maxItems: 10,
           description: 'read (compare): 2-10 video ids.',
         },
         aspects: { type: 'string', description: 'read (compare): comma-separated dimensions.' },
-        per_video: { type: 'number', description: 'read (compare): hits per video per aspect (default 2).' },
+        per_video: { type: 'number', description: 'library: 1-5 hits per video. compare: per aspect.' },
         max_total_chars: { type: 'number', description: 'read (compare): total transcript budget (default 40000).' },
         video_ids: {
           type: 'array',
           items: { type: 'string' },
-          minItems: 1,
-          maxItems: 100,
-          description: 'ingest: the 1-100 candidates you considered. Without campaign only default_selected starts; campaign:true runs them in later waves.',
+          description: 'library: limit to 1-30 indexed videos. ingest: 1-100 candidates. Only default_selected starts unless campaign:true.',
         },
         default_selected: {
           type: 'array',
           items: { type: 'string' },
-          minItems: 1,
-          maxItems: 100,
           description: 'ingest: exactly the ids to start now (max process_limit). Nothing else starts.',
         },
         campaign: { type: 'boolean', description: 'ingest shortlist: queue more than one wave.' },
@@ -5898,22 +5957,22 @@ function guardWrite(req, res) {
         primary: { type: 'string', description: 'ingest shortlist: the main row; must be in default_selected.' },
         reasons: {
           type: 'object',
-          additionalProperties: { type: 'string' },
+          additionalProperties: true,
           description: 'For shortlist: optional video_id -> one-sentence reason shown in the status table.',
         },
         job_id: { type: 'string', description: 'ingest: job id to poll.' },
         wait_ms: { type: 'number', description: 'ingest: wait 5000-90000 ms with one source or job_id. Omit for background work. Never loop over jobs.' },
         language: { type: 'string', description: 'ingest: override automatic speech language detection (zh, en, ja, ...).' },
         at: { type: 'string', description: 'evidence/frames: one time (01:12:34, 548s, 548000ms) or comma list. Evidence also accepts an ev_ ID.' },
-        around: { type: 'number', minimum: 0.1, maximum: 30, description: 'frames or visual ingest: seconds before and after each of 1-5 at times on one sheet. No range or count.' },
+        around: { type: 'number', description: 'frames or visual ingest: 0.1-30 seconds before and after each of 1-5 at times on one sheet. No range or count.' },
         checks: {
-          type: 'array', minItems: 1, maxItems: 32,
-          description: 'frames alone: review doubts (5 times). Only pair real observations. If unlocated use a subtitle or screen text cue instead of at (8 distinct cues max).',
+          type: 'array',
+          description: 'frames: 1-32 checks (5 times). Pair two real observations. If unlocated use a subtitle or screen text cue instead of at (8 distinct cues max).',
           items: { type: 'object', additionalProperties: false, properties: {
-            id: { type: 'string', maxLength: 32 },
-            at: { type: 'string', maxLength: 64, description: 'One or two times, e.g. 02:15,03:40' },
-            cue: { type: 'string', maxLength: 64 },
-            answers: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string', minLength: 1, maxLength: 64 } },
+            id: { type: 'string' },
+            at: { type: 'string', description: 'One or two times, e.g. 02:15,03:40' },
+            cue: { type: 'string' },
+            answers: { type: 'array', items: { type: 'string' }, description: 'Two answers, 1-64 characters each.' },
             uncertain: { type: 'boolean' },
           } },
         },
@@ -6031,6 +6090,15 @@ function guardWrite(req, res) {
       const cliCommand = String(argv && argv[0] || args.command || '')
       if (!argv) {
         const command = String(args.command || '')
+        if (command === 'find') {
+          const remedy = ['creator', 'titles', 'saved', 'cursor', 'sort'].some(k => args[k] !== undefined)
+            ? '用 creator 指定 B 站 UID 或主页，用 titles 筛选标题（1–8 个），不要同时传 query。翻页沿用原筛选条件。'
+            : args.scope === 'library' || args.per_video !== undefined || args.video_ids !== undefined
+              ? '库内检索用 scope="library" 和 query 或 queries。用 video_id 指定一条，或用 video_ids 指定 1–30 条。per_video 限定每片 1–5 处。'
+              : '请提供检索词或视频链接。按作者或日期筛选时请使用检索词。'
+          const error = { code: 'E_ARGS', message: '请检查检索条件。', remedy }
+          return { ok: false, text: JSON.stringify({ ok: false, error }), error }
+        }
         if (command === 'ingest' && args.scope === 'visual') {
           const error = { code: 'E_ARGS', message: '请提供本地视频的完整路径和要查看的时间点。链接或需要语音的问题请使用普通导入。' }
           return { ok: false, text: JSON.stringify({ ok: false, error }), error }

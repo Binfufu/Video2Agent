@@ -161,6 +161,14 @@ def parse_subtitle_file(path: str | Path, source: str = "caption") -> list[dict[
     return parse_subtitle_text(text, source=source)
 
 
+_TRACK_SUFFIX = re.compile(
+    r"(?:(?:[a-z]{2}|eng|zho|chi|jpn|kor|fra|fre|deu|ger|ita|spa|por|rus|ara|hin|yue|cmn|und)"
+    r"(?:[-_][a-z]{2,4}|[-_][0-9]{3})?(?:[-_][a-z]{2})?|"
+    r"forced|default|sdh|cc|简体|繁体|中文字幕)(?:\.(?:forced|default|sdh|cc))?",
+    re.I | re.ASCII,
+)
+
+
 def find_sidecar(video_path: str | Path) -> Path | None:
     p = Path(video_path)
     stem = p.with_suffix("")
@@ -170,12 +178,17 @@ def find_sidecar(video_path: str | Path) -> Path | None:
         candidates.append(Path(str(stem) + ".zh" + ext))
         candidates.append(Path(str(stem) + ".en" + ext))
     for c in candidates:
-        if c.exists():
+        if c.is_file():
             return c
-    if p.parent.exists():
-        for c in sorted(p.parent.glob(p.stem + "*.vtt")) + sorted(p.parent.glob(p.stem + "*.srt")):
-            if c.exists():
-                return c
+    # A prefix glob binds episode1 to episode10 and interprets literal [1]
+    # as a character class. Only accept a delimited language/track suffix.
+    if p.parent.is_dir():
+        prefix = p.stem + "."
+        matches = [c for c in p.parent.iterdir()
+                   if c.suffix.lower() in {".vtt", ".srt"} and c.stem.startswith(prefix)
+                   and _TRACK_SUFFIX.fullmatch(c.stem[len(prefix):]) and c.is_file()]
+        if matches:
+            return min(matches, key=lambda c: (c.suffix.lower() != ".vtt", c.name))
     return None
 
 

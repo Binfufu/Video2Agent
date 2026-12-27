@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 (2026-12-27)
+
+### Find the right passage across videos
+
+- Ask a question across your library or narrow it to a creator or a list of videos. Set a limit per video so one long recording leaves room for other sources. Each match includes the surrounding words and a time range to replay.
+- Search now keeps distinct passages from the same video and can include the lead-in to a key sentence. In this mode, a matching title alone does not count as evidence.
+- Search well-timed translations even when the title and subtitles use different writing systems. Video2Agent flags possible translations and checks the timing before using them.
+
+### Shortlist Bilibili uploads before watching
+
+- Filter a creator’s posts by title and date, then sort by views or recency. Reuse a saved list offline. When you ask for a few recent uploads, Video2Agent can stop after the first page.
+
+### More reliable recordings and DeepSeek Harness support
+
+- Short variable-frame-rate recordings now follow playback timestamps more closely when a frame stays on screen. Screen-text search can find matches that used to fall outside the result limit.
+- Local videos with similar names now pick the right subtitle file. A failed replacement keeps the usable subtitles.
+- DeepSeek Harness 0.4.0-rc.1 can load the plugin and show its full argument list in PTC mode. We verified upload filtering, cross-video search, transcript reading and frame delivery in both native and PTC modes.
+
 ## 0.8.3 (2026-12-24)
 
 ### More reliable subtitles for videos with sparse dialogue

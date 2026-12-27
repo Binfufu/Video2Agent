@@ -559,7 +559,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "video_search",
             "description": (
                 "Full-text search across indexed transcripts, on-screen OCR, and metadata. "
-                "Supply queries (2-8 synonym/ASR variants) to avoid false misses."
+                "Supply queries (2-8 variants) to avoid misses. For evidence across videos use per_video=2 "
+                "to spread passages across sources, with surrounding text and timestamps. Titles alone never qualify in this mode."
             ),
             "inputSchema": {
                 "type": "object",
@@ -567,10 +568,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "query": {"type": "string", "description": "Primary search query."},
                     "queries": {"type": "array", "items": {"type": "string"}, "description": "Additional query variants."},
                     "video_id": {"type": "string", "description": "Scope search to one video id/BV/URL."},
+                    "video_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 30,
+                                  "description": "Restrict passages to these indexed IDs, BVs or URLs."},
+                    "per_video": {"type": "integer", "minimum": 1, "maximum": 5,
+                                  "description": "Max passages per video, across indexed speech and OCR."},
+                    "uploader": {"type": "string", "description": "Exact indexed creator name or UID. Searches passages."},
                     "collection": {"type": "string", "description": "Scope search to a collection."},
                     "start": {"type": "string"},
                     "end": {"type": "string"},
-                    "modalities": {"type": "array", "items": {"type": "string"}},
+                    "modalities": {"type": "array", "items": {"type": "string"},
+                                   "description": "Use transcript for all speech, caption or asr for one source, ocr for screen text."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
                 },
                 "required": ["query"],
@@ -690,7 +697,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "Default platform='auto' routes English/non-Chinese queries to YouTube (with fast fallback to Bilibili if unreachable) and Chinese queries to Bilibili; "
                 "set platform='youtube'|'bilibili'|'douyin'|'youtube_bilibili'|'all' when a specific platform is requested. "
                 "URL previews include chapters and Bilibili parts when available. YouTube playlist URLs list entries. "
-                "Use creator alone to list Bilibili uploads. Continue with creator and next_cursor as cursor until complete. Stop if blocked."
+                "Use creator for Bilibili uploads. Filter titles, dates or sort by views. Repeat the filters with "
+                "next_cursor as cursor until complete. Stop if blocked. Only metadata, no content verification."
             ),
             "inputSchema": {
                 "type": "object",
@@ -698,6 +706,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "query": {"type": "string"},
                     "url": {"type": "string"},
                     "creator": {"type": "string", "description": "Bilibili UID or space URL. Metadata only."},
+                    "titles": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8,
+                               "description": "With creator, match any of these literal title substrings."},
+                    "saved": {"type": "boolean", "description": "With creator, read the last saved list offline. May be partial or outdated."},
                     "cursor": {"type": "string", "description": "Continue a creator list from next_cursor."},
                     "community": {
                         "type": "boolean",
@@ -724,7 +735,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "after": {"type": "string"},
                     "before": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 30,
-                              "description": "Defaults to 24 uploads for creator or 8 search results."},
+                              "description": "For the first N uploads set limit=N in default order. Defaults to 24 uploads or 8 search results."},
                 },
                 "additionalProperties": False,
             },
@@ -1407,8 +1418,9 @@ class McpServer:
         queries = args.get("queries")
         if queries is not None and not isinstance(queries, list):
             raise Video2AgentError("E_ARGS", "queries must be an array of strings")
-        vid = cli.resolve_video_ref(cfg, str(args["video_id"])) if args.get("video_id") else None
-        collection = str(args["collection"]).strip() if args.get("collection") else None
+        cross = any(k in args for k in ("video_ids", "per_video", "uploader"))
+        if "video_ids" in args and ("video_id" in args or not isinstance(args["video_ids"], list)):
+            raise Video2AgentError("E_ARGS", "请用 video_id 指定一条视频，或用 video_ids 数组指定多条。")
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
         limit = _int_arg(args, "limit", 8, low=1, high=30)
@@ -1417,13 +1429,21 @@ class McpServer:
         if modalities_raw is not None:
             if not isinstance(modalities_raw, list):
                 raise Video2AgentError("E_ARGS", "modalities must be an array of strings")
-            modalities = [str(m).strip().lower() for m in modalities_raw if str(m).strip()]
-            known = {"transcript", "ocr", "visual", "video", "caption", "asr", "segment",
-                     "video_meta", "ocr_track", "visual_segment"}
-            unknown = [m for m in modalities if m not in known]
-            if unknown:
-                raise Video2AgentError("E_BAD_MODALITY", "Unknown modalities: " + ", ".join(unknown))
+            modalities = cli._search_modalities([str(m) for m in modalities_raw])
 
+        if cross:
+            from .cross_search import search_sources
+
+            refs = [_require_str(args, "video_id")] if "video_id" in args else args.get("video_ids")
+            result = search_sources(
+                cfg, [query, *(queries or [])], video_ids=refs, per_video=args.get("per_video", 2),
+                collection=_require_str(args, "collection") if "collection" in args else None,
+                uploader=_require_str(args, "uploader") if "uploader" in args else None,
+                limit=limit, start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+            )
+            return _tool_ok(_redact_payload(result))
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id")) if "video_id" in args else None
+        collection = _require_str(args, "collection") if "collection" in args else None
         if queries:
             variants = [query, *[str(q).strip() for q in queries if str(q).strip()]]
             data = cli.search_queries(
@@ -1670,16 +1690,18 @@ class McpServer:
         if args.get("creator") is not None:
             from .creator import discover_creator
 
-            if (any(args.get(k) for k in ("query", "url", "uploader", "before", "after", "community", "playlist"))
+            if (any(args.get(k) for k in ("query", "url", "uploader", "community", "playlist"))
                     or args.get("platform", "auto") not in ("auto", "bilibili")
-                    or args.get("sort", "default") != "default"):
-                raise Video2AgentError("E_ARGS", "请单独提供 B 站主页或 UID。")
+                    or ("titles" in args and not isinstance(args["titles"], list))):
+                raise Video2AgentError("E_ARGS", "请提供 B 站主页或 UID，用 titles 筛选投稿标题。")
             data = discover_creator(cfg, _require_str(args, "creator"),
                                     cursor=_require_str(args, "cursor") if "cursor" in args else None,
+                                    titles=args.get("titles"), after=args.get("after"), before=args.get("before"),
+                                    sort=args.get("sort", "default"), saved=_bool_arg(args, "saved"),
                                     limit=_int_arg(args, "limit", 24, low=1, high=30))
             return _tool_ok(_redact_payload(data))
-        if "cursor" in args:
-            raise Video2AgentError("E_ARGS", "续查投稿时请同时提供主页或 UID。")
+        if "cursor" in args or "titles" in args or args.get("saved"):
+            raise Video2AgentError("E_ARGS", "筛选或续查投稿时请同时提供主页或 UID。")
         url = args.get("url")
         if url:
             data = cli.resolve_info(

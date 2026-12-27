@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import time
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import uuid4
@@ -822,8 +823,45 @@ class Database:
         row = self.one("SELECT COUNT(*) AS n FROM ocr_tracks WHERE video_id=?", [video_id])
         return int((row or {}).get("n") or 0)
 
+    def visual_filter(self, alias: str, labels: list[str] | None, params: list[Any],
+                      video_id: str | None) -> str:
+        """Match overlapping visual ranges before bounding a text/OCR query."""
+        if not labels:
+            return ""
+        if alias not in {"s", "o", "segments", "ocr_tracks"}:
+            raise ValueError("Invalid visual filter alias")
+        marks = ",".join("?" for _ in labels)
+        # A single-video search holds a read snapshot. Index its intervals
+        # once per query instead of rescanning them for every matching cue.
+        if video_id and self.conn.in_transaction:
+            starts, ends = [], []
+            for start, end in self.conn.execute(
+                f"SELECT start_ms,end_ms FROM visual_segments WHERE video_id=? AND score>=0 "
+                f"AND label IN ({marks}) ORDER BY start_ms", [video_id, *labels],
+            ):
+                starts.append(start)
+                ends.append(max(ends[-1], end) if ends else end)
+            if not starts:
+                return " AND 0"
+
+            def overlaps(start: int, end: int) -> bool:
+                # Earlier intervals can extend past later nested intervals.
+                i = bisect_left(starts, end)
+                return i > 0 and ends[i - 1] > start
+
+            self.conn.create_function("v2a_visual_overlap", 2, overlaps)
+            return f" AND v2a_visual_overlap({alias}.start_ms, {alias}.end_ms)"
+
+        # Keep library searches in a single statement without loading every
+        # video's intervals into memory.
+        params.extend(labels)
+        return (f" AND EXISTS (SELECT 1 FROM visual_segments vs WHERE vs.video_id={alias}.video_id"
+                f" AND vs.start_ms < {alias}.end_ms AND vs.end_ms > {alias}.start_ms"
+                f" AND vs.score>=0 AND vs.label IN ({marks}))")
+
     def get_ocr_tracks(self, video_id: str, start_ms: int | None = None, end_ms: int | None = None,
-                       limit: int = 500) -> list[dict[str, Any]]:
+                       limit: int = 500, *,
+                       visual_types: list[str] | None = None) -> list[dict[str, Any]]:
         sql = "SELECT * FROM ocr_tracks WHERE video_id=?"
         params: list[Any] = [video_id]
         if start_ms is not None:
@@ -832,6 +870,7 @@ class Database:
         if end_ms is not None:
             sql += " AND start_ms <= ?"
             params.append(end_ms)
+        sql += self.visual_filter("ocr_tracks", visual_types, params, video_id)
         sql += " ORDER BY start_ms LIMIT ?"
         params.append(limit)
         rows = self.all(sql, params)
@@ -863,7 +902,8 @@ class Database:
     def search_segments(self, match_query: str, video_id: str | None = None, limit: int = 20,
                         video_ids: list[str] | None = None,
                         start_ms: int | None = None, end_ms: int | None = None, *,
-                        ready_only: bool = False, sources: list[str] | None = None) -> list[dict[str, Any]]:
+                        ready_only: bool = False, sources: list[str] | None = None,
+                        visual_types: list[str] | None = None) -> list[dict[str, Any]]:
         sql = ("SELECT s.*, bm25(segment_fts) AS rank FROM segment_fts "
                "JOIN segments s ON s.id=segment_fts.segment_id WHERE segment_fts MATCH ?")
         params: list[Any] = [match_query]
@@ -888,6 +928,7 @@ class Database:
         if sources:
             sql += " AND s.source IN (%s)" % ",".join("?" * len(sources))
             params.extend(sources)
+        sql += self.visual_filter("s", visual_types, params, video_id)
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         rows = self.all(sql, params)
@@ -898,7 +939,8 @@ class Database:
     def search_ocr(self, match_query: str, video_id: str | None = None, limit: int = 20,
                    video_ids: list[str] | None = None,
                    start_ms: int | None = None, end_ms: int | None = None, *,
-                   ready_only: bool = False) -> list[dict[str, Any]]:
+                   ready_only: bool = False,
+                   visual_types: list[str] | None = None) -> list[dict[str, Any]]:
         sql = ("SELECT o.*, bm25(ocr_fts) AS rank FROM ocr_fts "
                "JOIN ocr_tracks o ON o.id=ocr_fts.track_id WHERE ocr_fts MATCH ?")
         params: list[Any] = [match_query]
@@ -916,6 +958,7 @@ class Database:
         if end_ms is not None:
             sql += " AND o.start_ms<=?"
             params.append(int(end_ms))
+        sql += self.visual_filter("o", visual_types, params, video_id)
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         rows = self.all(sql, params)

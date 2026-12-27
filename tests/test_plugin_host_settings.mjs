@@ -156,7 +156,8 @@ assert.match(routingSection.text(), /Skip unrelated requests/, 'unrelated querie
 assert.doesNotMatch(routingSection.text(), /Before you run a web search/)
 assert.match(routingSection.text(), /creator posts.*even after web search or without a link/)
 assert.match(routingSection.text(), /Account or library access only on request/)
-assert.match(routingSection.text(), /creator alone with UID or space URL.*names search by query first/)
+assert.match(routingSection.text(), /creator with UID or space URL.*omit query.*names search by query first/)
+assert.match(routingSection.text(), /scope:"library".*per_video.*context/)
 assert.match(registeredTool.description, /replays and original clips/)
 assert.match(registeredTool.description, /Skip live feeds/)
 assert.deepEqual(__test.commandArgs({ command: 'outline', detail: 'state', video_id: 'vid_test' }), ['overview', 'vid_test', '--state', '--json'])
@@ -242,6 +243,11 @@ assert.equal(__test.commandArgs({ command: 'frames', video_id: 'vid_1' }), null)
 assert.equal(__test.commandArgs({ command: 'frames', video_id: '//server/file.mp4' }), null)
 const reviewArgs = { command: 'frames', video_id: 'vid_1', checks: [{ at: '0:10,0:20', answers: ['红', '蓝'] }] }
 assert.deepEqual(__test.commandArgs(reviewArgs), ['frames', 'vid_1', '--checks', JSON.stringify(reviewArgs.checks), '--json'])
+assert.ok(__test.commandArgs({ ...reviewArgs, checks: [{ id: 'a'.repeat(32), cue: '字'.repeat(64), answers: ['🎬'.repeat(64), '蓝'] }] }))
+for (const check of [
+  { id: 'a'.repeat(33) }, { cue: '字'.repeat(65) }, { at: '1'.repeat(65) }, { answers: ['a'] },
+  { answers: ['a', 'b', 'c'] }, { answers: ['a', ' '] }, { answers: ['a', 2] }, { answers: ['a', '🎬'.repeat(65)] },
+]) assert.equal(__test.commandArgs({ ...reviewArgs, checks: [check] }), null)
 for (const invalid of [{ command: 'ingest' }, { at: '0' }, { around: 1 }, { start: 0 }, { view: 'ocr' },
   { mode: 'survey' }, { checks: [] }, { checks: Array(33).fill({}) }, { checks: ['x'.repeat(17000)] }]) {
   assert.equal(__test.commandArgs({ ...reviewArgs, ...invalid }), null)
@@ -253,7 +259,8 @@ assert.ok(!__test.commandArgs({ ...manyTimes, at: '1,2,3,4,5,6,7' }).includes('-
 assert.ok(__test.commandArgs({ ...manyTimes, at: '8', count: 8 }).includes('--sheet'))
 assert.deepEqual(__test.commandArgs(eventArgs),
   ['frames', 'vid_1', '--at', '6.5s,167.4s', '--count', '1', '--around', '0.5', '--json'])
-for (const invalid of [{ start: 1 }, { mode: 'survey' }, { count: 2 }, { around: 31 }, { at: '1,2,3,4,5,6' }]) {
+for (const around of [0.1, 30]) assert.ok(__test.commandArgs({ ...eventArgs, around }))
+for (const invalid of [{ start: 1 }, { mode: 'survey' }, { count: 2 }, { around: 0.09 }, { around: 31 }, { at: '1,2,3,4,5,6' }]) {
   assert.equal(__test.commandArgs({ ...eventArgs, ...invalid }), null)
 }
 assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: 'vid_1', start: 0, end: 30, sheet: true }),
@@ -539,18 +546,45 @@ assert.equal(toolProperties.playlist.type, 'boolean')
 assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
 assert.match(toolProperties.admin_action.description, /explicit user consent/)
 assert.equal(toolProperties.model.type, 'string')
-const { roi, events, track, compare_video_id, community, playlist, model, around, checks, creator, cursor, ...otherToolProperties } = toolProperties
+const { roi, events, track, compare_video_id, community, playlist, model, around, checks, creator, cursor,
+  titles, saved: savedListing, sort, ...otherToolProperties } = toolProperties
 assert.equal(creator.type, 'string')
 assert.equal(cursor.type, 'string')
 assert.ok(JSON.stringify({ creator, cursor }).length <= 210, 'keep both listing options compact')
-assert.equal(checks.maxItems, 32)
-assert.equal(checks.items.properties.answers.maxItems, 2)
+assert.equal(titles.items.type, 'string')
+assert.match(titles.description, /1-8/)
+assert.equal(savedListing.type, 'boolean')
+assert.deepEqual(sort.enum, ['default', 'recent', 'views'])
+assert.ok(JSON.stringify({ titles, saved: savedListing, sort }).length <= 335, 'keep filter hints short')
+assert.match(toolProperties.per_video.description, /library/)
+assert.match(toolProperties.video_ids.description, /1-30/)
+assert.match(checks.description, /1-32/)
+assert.equal(checks.items.properties.answers.items.type, 'string')
 assert.ok(JSON.stringify(checks).length <= 700, 'keep review options compact')
-assert.equal(around.minimum, 0.1)
-assert.equal(around.maximum, 30)
+assert.match(around.description, /0\.1-30/)
+// The PTC renderer drops the entire argument type on one unsupported keyword.
+function assertDshSchema(node) {
+  for (const key of Object.keys(node)) {
+    assert.ok(['type', 'description', 'properties', 'additionalProperties', 'required', 'enum', 'items'].includes(key), key)
+  }
+  if ('additionalProperties' in node) assert.equal(typeof node.additionalProperties, 'boolean')
+  if (node.items) assertDshSchema(node.items)
+  for (const child of Object.values(node.properties || {})) assertDshSchema(child)
+}
+assertDshSchema(registeredTool.parameters)
+assertDshSchema(registeredTool.output.schema)
 assert.ok(Object.keys(otherToolProperties).length <= 57, 'keep the original schema budget aside from perceive, URL preview, speech setup and event comparison')
 const timingOptions = ['wait_ms', 'language', 'at', 'sheet', 'around'].map(k => [k, toolProperties[k]])
 assert.ok(JSON.stringify(Object.fromEntries(timingOptions)).length <= 900, 'event comparison must fit the previous timing options budget')
+for (const [params, hint] of [
+  [{ creator: '123', query: 'x' }, /titles.*query/],
+  [{ scope: 'library', query: 'x', video_ids: [] }, /video_ids.*per_video/],
+]) {
+  const result = await registeredTool.execute({ command: 'find', ...params })
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'E_ARGS')
+  assert.match(result.error.remedy, hint)
+}
 const previewUrl = 'https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLdemo'
 assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl }),
   ['resolve', previewUrl, '--json'])
@@ -567,7 +601,7 @@ assert.deepEqual(__test.commandArgs({
   command: 'perceive', video_id: 'before', roi: '', compare_video_id: '  ',
 }), ['perceive', 'before', '--json'])
 assert.ok(registeredTool.parameters.properties.douyin_action.enum.includes('profiles'), 'the batch action must be routable')
-assert.equal(registeredTool.parameters.properties.douyin_urls.maxItems, 10, 'the batch schema must bound the array')
+assert.match(registeredTool.parameters.properties.douyin_urls.description, /1-10/)
 assert.equal(registeredTool.parameters.properties.command.enum.length, 8, 'the model-facing command enum must stay at eight verbs')
 for (const model of ['sensevoice', ' SenseVoice-INT8 ', 'sensevoice-small', 'parakeet-v3',
   'parakeet', 'parakeet-tdt', 'parakeet-tdt-v3', 'whisper-turbo', 'large-v3-turbo', ' Turbo ',
@@ -2012,6 +2046,46 @@ assert.equal(commandArgs({ command: 'find', query: 'q', scope: 'library' })[0], 
   assert.deepEqual(compact.groups.map(({ warning_ids, ...g }) => ({ ...g, warnings: warning_ids.map(i => compact.warnings[i]) })), original.groups)
   assert.equal(pluginModule.__test.reduceLocalMatches(compact), compact)
 }
+{
+  const list = { command: 'find', creator: '123' }
+  assert.deepEqual(commandArgs({ ...list, titles: ['实习', 'AI 入门'], sort: 'views', saved: true, after: '1w', before: '2026-12-01', cursor: 'key:2' }),
+    ['discover', '--creator', '123', '--limit', '24', '--cursor', 'key:2', '--titles', '实习', 'AI 入门',
+      '--after', '1w', '--before', '2026-12-01', '--sort', 'views', '--saved', '--no-covers', '--json'])
+  assert.deepEqual(commandArgs({ ...list, saved: false }), commandArgs(list))
+  assert.equal(commandArgs({ command: 'find', url: 'https://example.org', after: '1w' }), null)
+  assert.equal(commandArgs({ command: 'find', url: 'https://example.org', query: 'other' }), null)
+  for (const bad of [
+    { titles: [] }, { titles: Array(9).fill('AI') }, { titles: 'AI' }, { titles: [' '] }, { titles: ['AI', ' --home'] }, { titles: ['x\ny'] },
+    { titles: [null] }, { titles: Array(9).fill('x') }, { saved: 'false' }, { sort: 'invalid' },
+    { query: '' }, { queries: ['x'] }, { after: '--home' }, { before: ' ' }, { video_ids: ['v'] }, { per_video: 1 },
+    { compare_video_ids: ['a', 'b'] },
+  ]) assert.equal(commandArgs({ ...list, ...bad }), null)
+  const library = { command: 'find', scope: 'library', query: '岗位' }
+  const base = ['search', '岗位', '--limit', '8', '--json']
+  assert.deepEqual(commandArgs(library), base)
+  assert.deepEqual(commandArgs({ ...library, per_video: 1 }), [...base, '--per-video', '1', '--compact'])
+  assert.deepEqual(commandArgs({ ...library, video_id: 'a', per_video: 1, uploader: '张' }),
+    ['search', '岗位', '--video', 'a', '--limit', '8', '--json', '--per-video', '1', '--uploader', '张', '--compact'])
+  assert.deepEqual(commandArgs({ ...library, uploader: '某作者' }), [...base, '--uploader', '某作者', '--compact'])
+  assert.deepEqual(commandArgs({ ...library, video_ids: ['a'] }), [...base, '--video-ids', 'a', '--compact'])
+  assert.deepEqual(commandArgs({ ...library, video_ids: ['a', 'b'], uploader: '123', per_video: 5, queries: ['岗位', '实习'] }),
+    [...base, '--queries', '实习', '--per-video', '5', '--video-ids', 'a', 'b', '--uploader', '123', '--compact'])
+  assert.deepEqual(commandArgs({ command: 'find', scope: 'library', queries: ['岗位', '工作'] }),
+    [...base, '--queries', '工作', '--compact'])
+  assert.deepEqual(commandArgs({ ...library, command: 'read', video_id: 'a', queries: ['工作'] }),
+    ['search', '岗位', '--video', 'a', '--limit', '2', '--json', '--queries', '工作', '--compact'])
+  for (const bad of [
+    { per_video: 0 }, { per_video: 6 }, { per_video: 1.5 }, { per_video: '1' }, { video_ids: [] },
+    { video_ids: Array(31).fill('a') }, { video_ids: ['a', ' --force'] }, { video_ids: ['v', ''] }, { queries: Array(33).fill('a') },
+    { video_ids: 'a' }, { uploader: '--home' }, { uploader: 'a\0b' }, { uploader: ' ' }, { before: '7d' },
+    { url: 'https://example.org' }, { start: '--home' }, { queries: ['a', '--force'] }, { compare_video_ids: ['a', 'b'] },
+    { video_id: '', per_video: 1 }, { video_id: 'a', video_ids: ['b'] }, { video_id: ' ', uploader: '张' },
+  ]) assert.equal(commandArgs({ ...library, ...bad }), null)
+  for (const misplaced of [{ saved: true }, { sort: 'views' }, { titles: ['x'] }, { video_ids: ['a'] }, { per_video: 1 },
+    { video_id: 'a' }, { compare_video_ids: ['a', 'b'] }, { query: ' --home' }, { start: '0' }]) {
+    assert.equal(commandArgs({ command: 'find', query: 'x', ...misplaced }), null)
+  }
+}
 const searchWindow = commandArgs({ command: 'find', query: 'q', scope: 'library', video_id: 'v', start: '00:02:00', end: '00:03:00' })
 assert.equal(flagValue(searchWindow, '--start'), '00:02:00')
 assert.equal(flagValue(searchWindow, '--end'), '00:03:00')
@@ -2025,6 +2099,9 @@ assert.equal(commandArgs({ command: 'outline', video_id: 'v', detail: 'overview'
 assert.equal(commandArgs({ command: 'outline', video_id: 'v', detail: 'map' })[0], 'map')
 assert.equal(commandArgs({ command: 'read', video_id: 'v' })[0], 'transcript')
 assert.equal(commandArgs({ command: 'read', compare_video_ids: ['a', 'b'] })[0], 'compare')
+for (const ids of [['a'], Array(11).fill('a'), ['a', '--help'], ['a', '']]) {
+  assert.equal(commandArgs({ command: 'read', compare_video_ids: ids }), null)
+}
 assert.equal(commandArgs({ command: 'ingest', source: 'x' })[0], 'ingest')
 assert.equal(commandArgs({ command: 'ingest', job_id: 'job_1', wait_ms: 4000 }).includes('--wait'), true)
 assert.equal(commandArgs({ command: 'ingest' }), null, 'an ingest without a source is still an argument error')
@@ -2405,6 +2482,16 @@ const slCandidates = [
 ]
 fs.writeFileSync(__test.discoveryLastPath(''), JSON.stringify({ at: Date.now(), query: '大模型评测', candidates: slCandidates }), 'utf8')
 process.env.VIDEO2AGENT_BIN = 'definitely-missing-video2agent-binary-xyz'
+for (const [invalid, code] of [
+  [{ default_selected: Array(101).fill('BV1aaaaaaaa1') }, 'E_SHORTLIST_DEFAULT'],
+  [{ video_ids: Array(101).fill('BV1aaaaaaaa1') }, 'E_SHORTLIST_COUNT'],
+  [{ reasons: { BV1aaaaaaaa1: 5 } }, 'E_SHORTLIST_REASON'],
+]) {
+  const rejected = await registeredTool.execute({
+    command: 'ingest', video_ids: ['BV1aaaaaaaa1'], default_selected: ['BV1aaaaaaaa1'], primary: 'BV1aaaaaaaa1', ...invalid,
+  })
+  assert.equal(rejected.error.code, code)
+}
 const shortlist = await registeredTool.execute({ command: 'shortlist', video_ids: ['BV1aaaaaaaa1', 'BV1bbbbbbbb1'], default_selected: ['BV1aaaaaaaa1'], primary: 'BV1aaaaaaaa1', reasons: { BV1aaaaaaaa1: '最相关' } })
 assert.equal(shortlist.ok, false, 'a missing CLI must fail the start, not fake success')
 assert.equal(shortlist.error.code, 'E_START')

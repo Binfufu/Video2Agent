@@ -21,6 +21,12 @@ if (!pkg.dsh?.client?.platform) throw new Error('missing dsh.client')
 if (!pkg.files.includes('client.js') || !pkg.files.includes('index.js') || !pkg.files.includes('campaign.js')) throw new Error('missing files entries')
 if (!pkg.peerDependencies?.['@deepseek-ai/dsh']) throw new Error('missing dsh peer')
 if (pkg.dependencies?.['@deepseek-ai/dsh-tools']) throw new Error('plugin must not ship a second dsh-tools copy')
+const locked = JSON.parse(fs.readFileSync(path.join(path.dirname(pkgPath), 'package-lock.json'), 'utf8'))
+assert.deepEqual(locked.packages[''].peerDependencies, pkg.peerDependencies)
+// DSH checks its peer range before loading index.js. Keep the desktop RC and
+// its bundled schema library in scope without admitting untested minors.
+assert.ok(pkg.peerDependencies['@deepseek-ai/dsh'].split(' || ').includes('>=0.4.0-rc.1 <0.4.1-0'))
+assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('~3.21.0'))
 
 const patchPath = path.join(root, 'packages/dsh-video2agent', pkg.dsh.bundle.patch.replace('./', ''))
 if (!fs.existsSync(patchPath)) throw new Error('bundle patch file missing')

@@ -66,6 +66,59 @@ class CueSearchTests(unittest.TestCase):
         rows = json.loads(replay["content"][-1]["text"])["transcript"]
         self.assertEqual([r["text"] for r in rows], ["This is the visual", "cortex."])
 
+    def test_visual_query_uses_window_even_without_matching_speech(self):
+        self.add("lesson", [(i * 3000, "Revenue rose", "caption", 1.0, None) for i in range(12)])
+        with Database(self.cfg.db_path) as db:
+            db.insert_visual_segments("lesson", [
+                dict(start_ms=i * 3000, end_ms=i * 3000 + 2000, label="table_like", score=1)
+                for i in range(12)])
+        for q in ("table", "表格"):
+            hits = search(self.cfg, q, modalities=["visual"], start_ms=31000, end_ms=32000)["results"]
+            self.assertEqual([r["start_ms"] for r in hits], [30000])
+        self.assertFalse(search(self.cfg, "table unicorn", modalities=["visual"])["results"])
+
+    def test_visual_filter_before_fulltext_limit_for_transcript_and_ocr(self):
+        self.add("lesson", [(i * 3000, f"cortex chapter {i}", "caption", 1.0, None) for i in range(260)])
+        with Database(self.cfg.db_path) as db:
+            db.conn.execute("UPDATE videos SET duration_ms=800000 WHERE id='lesson'")
+            db.insert_ocr_tracks("lesson", [
+                dict(start_ms=i * 3000, end_ms=i * 3000 + 2000, text=f"cortex chapter {i}",
+                     tokens=tokens_for_search(f"cortex chapter {i}")) for i in range(260)])
+            db.insert_visual_segments("lesson", [
+                dict(start_ms=t, end_ms=t + 2000, label="table_like", score=1) for t in (0, 750000)])
+        for branch in ("transcript", "ocr"):
+            for vid in (None, "lesson"):
+                hits = search(self.cfg, "cortex", video_id=vid, modalities=[branch],
+                              visual_types=["table_like"])["results"]
+                self.assertEqual({r["start_ms"] for r in hits}, {0, 750000})
+                self.assertEqual({r["title"] for r in hits}, {"Lecture"})
+
+    def test_timestamp_ocr_filters_before_taking_nearest_rows(self):
+        self.add("lesson", [])
+        with Database(self.cfg.db_path) as db:
+            db.insert_ocr_tracks("lesson", [
+                dict(start_ms=t, end_ms=t + 100, text=f"row {t}") for t in range(11300, 12100, 100)])
+            db.insert_visual_segments("lesson", [
+                dict(start_ms=12000, end_ms=13000, label="table_like", score=1)])
+        hits = search(self.cfg, "00:00:12", video_id="lesson", modalities=["ocr"],
+                      visual_types=["table_like"])["results"]
+        self.assertEqual([r["start_ms"] for r in hits], [12000])
+
+    def test_nested_visual_intervals_and_touching_edges(self):
+        self.add("lesson", [(t, f"cortex chapter {t}", "caption", 1.0, None)
+                            for t in (0, 2000, 6000, 8000, 12000)])
+        with Database(self.cfg.db_path) as db:
+            db.insert_visual_segments("lesson", [
+                dict(start_ms=a, end_ms=b, label=label, score=1)
+                for a, b, label in [(2000, 8000, "table_like"), (3000, 4000, "table_like"),
+                                    (12000, 13000, "slide_like")]])
+        for vid in ("lesson", None):
+            for labels, expected in [(["table_like"], {2000, 6000}), (["slide_like"], {12000}),
+                                     (["table_like", "slide_like"], {2000, 6000, 12000})]:
+                hits = search(self.cfg, "cortex", video_id=vid, modalities=["caption"],
+                              visual_types=labels)["results"]
+                self.assertEqual({r["start_ms"] for r in hits}, expected)
+
     def test_visual_filter_applies_before_fallback_limits(self):
         self.add("lesson", [(i * 3000, "Lecture 42 Q K V", "caption", 0.9, "A") for i in range(22)])
         with Database(self.cfg.db_path) as db:

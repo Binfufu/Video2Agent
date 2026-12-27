@@ -30,6 +30,7 @@ into an explicit warning instead of a silent ASR fallback.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -313,6 +314,8 @@ def caption_content_mismatch(
     title: str | None,
     description: str | None = None,
     tags: list[str] | tuple[str, ...] | None = None,
+    *,
+    require_support: bool = False,
 ) -> bool:
     """Catch a track whose words have nothing to do with the video's metadata.
 
@@ -331,13 +334,60 @@ def caption_content_mismatch(
     else:
         context = " ".join([str(title or ""), str(description or ""), " ".join(tags or [])])
         context_units = set(query_units(context, max_units=64))
-    if len(context_units) < 3 or not segments:
+    # Two specific words are useful when an independent video clock also
+    # contradicts a potential translation. Leave short file names alone.
+    substantial = require_support and len(context_units) == 2 and sum(map(len, context_units)) >= 10
+    if (len(context_units) < 3 and not substantial) or not segments:
         return False
     caption_text = " ".join(str(s.get("text") or "") for s in segments[:120])
     caption_units = set(query_units(caption_text, max_units=96))
     if len(caption_units) < 8:
         return False
-    return not (context_units & caption_units)
+    shared = context_units & caption_units
+    if require_support and len(shared) == 1:
+        # One loanword or number in an unrelated line is not enough to
+        # identify a track whose duration also disagrees with the video.
+        word = next(iter(shared))
+        return sum(word in query_units(str(s.get("text") or "")) for s in segments[:120]) < 2
+    return not shared
+
+
+def different_caption_scripts(title: str | None, segments: list[dict[str, Any]]) -> bool:
+    """An English title and Chinese subtitles (or the reverse) are not lexical peers.
+
+    Stay conservative for mixed-script titles, tiny samples and repeated labels.
+    This is a reason to check the timeline, never proof of track identity.
+    """
+    title = str(title or "")
+    latin = len(re.findall("[A-Za-z]", title))
+    han = len(re.findall(r"[\u3400-\u9fff]", title))
+    if not ((latin >= 8 and not han) or (han >= 5 and not latin)):
+        return False
+    sample = segments[:120]
+    if len(sample) < 8 or len({str(s.get("text") or "").strip() for s in sample}) < 8:
+        return False
+    text = " ".join(str(s.get("text") or "") for s in sample)
+    count = len(re.findall(r"[\u3400-\u9fff]" if latin else "[A-Za-z]", text))
+    return count >= (48 if latin else 96) and count >= 0.8 * sum(ch.isalpha() for ch in text)
+
+
+def translation_timeline_fits(segments: list[dict[str, Any]], duration_ms: int, last_ms: int) -> bool:
+    """Require speech from near the beginning to near the end of an independent clock."""
+    if duration_ms <= 0 or not -500 <= duration_ms - last_ms <= min(24000, duration_ms // 10):
+        return False
+    sample = segments[:120]
+    if not sample or not 0 <= int(sample[0].get("start_ms") or 0) <= min(12000, duration_ms // 10):
+        return False
+    covered = prev = 0
+    for row in sample:
+        start = int(row.get("start_ms") or 0)
+        end = int(row.get("end_ms") or 0)
+        if start < 0 or end <= start or end > duration_ms + 500:
+            return False
+        # Ignore overlap and don't mistake a single held title card for a full track.
+        covered += min(10000, max(0, end - max(prev, start)))
+        prev = max(prev, end)
+    return covered >= 0.45 * prev
 
 
 def bilibili_captions(

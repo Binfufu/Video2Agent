@@ -33,6 +33,31 @@ class PartialCaptionTests(unittest.TestCase):
     def analyze(self, media="auto"):
         return pipeline._analyze(self.cfg, str(self.media), resolved_source=self.source, media=media, need_index=False)
 
+    def test_local_resolution_never_binds_another_episode(self):
+        from video2agent import sources
+        for stem, end in (("episode1", 10), ("episode2", 50), ("episode[3]", 50)):
+            with self.subTest(stem=stem):
+                media = self.media.with_name(stem + ".mp4")
+                media.touch()
+                other = media.with_name(stem.strip("]").replace("[", "") + "0.srt")
+                other.write_text(f"1\n00:00:00,000 --> 00:00:{end},000\nWrong episode\n", encoding="utf8")
+                with patch.object(sources, "probe", return_value=self.source["probe"]):
+                    resolved = sources.resolve_source(str(media), self.cfg)
+                result = pipeline._analyze(self.cfg, str(media), resolved_source=resolved,
+                                           media="auto", need_index=False)
+                self.assertFalse(result["capabilities"]["transcript"])
+                self.assertEqual(resolved["subtitles"], [])
+
+    def test_literal_name_with_language_suffix_and_exact_precedence(self):
+        from video2agent.text import find_sidecar
+        media = self.media.with_name("episode[1].mp4")
+        language = media.with_suffix(".zh-Hans.srt")
+        language.touch()
+        self.assertEqual(find_sidecar(media), language)
+        exact = media.with_suffix(".srt")
+        exact.touch()
+        self.assertEqual(find_sidecar(media), exact)
+
     def test_no_audio_keeps_partial_and_warns_on_reads(self):
         result = self.analyze()
         self.assertEqual(result["capabilities"]["transcript_coverage"], 0.2)
